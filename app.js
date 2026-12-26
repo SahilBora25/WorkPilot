@@ -2,14 +2,27 @@
   "use strict";
 
   const Core = globalThis.WorkPilotCore;
+  const Finance = globalThis.WorkPilotFinance;
+  const Documents = globalThis.WorkPilotDocuments;
 
   // Keep the original storage keys so existing Workday Garden data is migrated in place.
   const STORAGE = {
     tasks: "workday-garden-tasks-v1",
     daily: "workday-garden-daily-tasks-v1",
     events: "workpilot-events-v1",
+    financeTransactions: "workpilot-finance-transactions-v1",
+    financeIncome: "workpilot-finance-income-v1",
+    financeBudgets: "workpilot-finance-budgets-v1",
+    financeSavings: "workpilot-finance-savings-v1",
+    financeSavingsContributions: "workpilot-finance-savings-contributions-v1",
+    financeRecurring: "workpilot-finance-recurring-v1",
+    financeCategories: "workpilot-finance-categories-v1",
+    documents: "workpilot-documents-v1",
+    documentFolders: "workpilot-document-folders-v1",
+    documentSettings: "workpilot-document-settings-v1",
     theme: "workpilot-theme-v1",
-    focus: "workpilot-focus-timer-v1"
+    focus: "workpilot-focus-timer-v1",
+    onboardingSeen: "workpilot-onboarding-seen-v1"
   };
 
   const app = document.querySelector("#app");
@@ -32,17 +45,91 @@
     focusRunning: false,
     focusCompletedPending: false,
     dailyView: "active",
-    renderedDay: todayKey()
+    renderedDay: todayKey(),
+    homeDocTab: "recent",
+    financeUI: {
+      tab: "overview",
+      month: Core.financeMonthKey(new Date()),
+      expenseSearch: "",
+      expenseCategory: "all",
+      expensePayment: "all",
+      expenseStart: "",
+      expenseEnd: "",
+      expenseFiltersOpen: false,
+      incomeSearch: "",
+      incomeSource: "all",
+      incomeStart: "",
+      incomeEnd: "",
+      incomeFiltersOpen: false,
+      reportStart: `${new Date().getFullYear()}-${pad(new Date().getMonth() + 1)}-01`,
+      reportEnd: todayKey(),
+      reportCategory: "all",
+      reportType: "all",
+      reportPayment: "all",
+      reportView: "overview",
+      reportFiltersOpen: false
+    },
+    documentsUI: {
+      view: "all",
+      folderId: null,
+      uploadFolderId: "",
+      uploadOptionsOpen: false,
+      duplicateMode: "rename",
+      search: "",
+      fileType: "all",
+      uploadedFrom: "",
+      uploadedTo: "",
+      modifiedFrom: "",
+      modifiedTo: "",
+      sort: "modified-desc",
+      favouritesOnly: false,
+      filtersOpen: false,
+      foldersOpen: true,
+      quickTab: "recent"
+    }
   };
 
   const savedTasks = readJSON(STORAGE.tasks, []);
   const savedDailyTasks = readJSON(STORAGE.daily, []);
   const savedEvents = readJSON(STORAGE.events, []);
+  const savedFinanceTransactions = readJSON(STORAGE.financeTransactions, []);
+  const savedFinanceIncome = readJSON(STORAGE.financeIncome, []);
+  const savedFinanceBudgets = readJSON(STORAGE.financeBudgets, []);
+  const savedFinanceSavings = readJSON(STORAGE.financeSavings, []);
+  const savedFinanceContributions = readJSON(STORAGE.financeSavingsContributions, []);
+  const savedFinanceRecurring = readJSON(STORAGE.financeRecurring, []);
+  const savedFinanceCategories = readJSON(STORAGE.financeCategories, []);
+  const savedDocuments = readJSON(STORAGE.documents, []);
+  const savedDocumentFolders = readJSON(STORAGE.documentFolders, []);
+  const savedDocumentSettings = readJSON(STORAGE.documentSettings, null);
   let tasks = (Array.isArray(savedTasks) ? savedTasks : []).map(normalizeTask);
   let dailyTasks = (Array.isArray(savedDailyTasks) ? savedDailyTasks : []).map(normalizeDailyTask);
   let events = (Array.isArray(savedEvents) ? savedEvents : []).map(normalizeEvent);
+  const financeData = {
+    transactions: (Array.isArray(savedFinanceTransactions) ? savedFinanceTransactions : []).map(normalizeFinanceTransaction),
+    income: (Array.isArray(savedFinanceIncome) ? savedFinanceIncome : []).map(normalizeFinanceIncome),
+    budgets: (Array.isArray(savedFinanceBudgets) ? savedFinanceBudgets : []).map(normalizeFinanceBudget),
+    savings: (Array.isArray(savedFinanceSavings) ? savedFinanceSavings : []).map(normalizeFinanceSaving),
+    savingsContributions: (Array.isArray(savedFinanceContributions) ? savedFinanceContributions : []).map(normalizeSavingsContribution),
+    recurring: (Array.isArray(savedFinanceRecurring) ? savedFinanceRecurring : []).map(normalizeFinanceRecurring),
+    categories: (Array.isArray(savedFinanceCategories) ? savedFinanceCategories : []).map(c => String(c || "").trim()).filter(Boolean)
+  };
+  let documentsData = {
+    documents: (Array.isArray(savedDocuments) ? savedDocuments : []).map(normalizeDocument),
+    folders: Array.isArray(savedDocumentFolders) ? savedDocumentFolders : [],
+    settings: {
+      maxUploadBytes: Number.isFinite(Number(savedDocumentSettings?.maxUploadBytes)) && Number(savedDocumentSettings.maxUploadBytes) >= 1024 * 1024
+        ? Math.min(50 * 1024 * 1024, Math.floor(Number(savedDocumentSettings.maxUploadBytes)))
+        : 10 * 1024 * 1024
+    }
+  };
+  const seededFolders = Documents.seedDefaultFolders(documentsData.folders, documentsData.documents);
+  documentsData.folders = seededFolders.folders;
+  if (seededFolders.changed) saveDocuments();
   let toastTimer = null;
   let searchTimer = null;
+  let moduleSearchTimer = null;
+  let activeModalClose = null;
   let lastTaskCheckpointAt = Date.now();
   let modalReturnFocus = null;
   let modalReturnDescriptor = null;
@@ -131,6 +218,96 @@
     };
   }
 
+  function normalizeFinanceTransaction(item) {
+    return {
+      id: String(item?.id || createId()),
+      amount: Math.max(0, Core.roundMoney(item?.amount)),
+      category: String(item?.category || "Other").trim() || "Other",
+      date: Core.validDateKey(String(item?.date || "")) ? String(item.date) : todayKey(),
+      paymentMethod: ["Cash", "UPI", "Card", "Bank Transfer"].includes(item?.paymentMethod) ? item.paymentMethod : "UPI",
+      description: String(item?.description || ""),
+      recurringId: item?.recurringId ? String(item.recurringId) : null,
+      recurringDueDate: item?.recurringDueDate ? String(item.recurringDueDate) : null,
+      createdAt: Number(item?.createdAt) || Date.now()
+    };
+  }
+  function normalizeFinanceIncome(item) {
+    const rawSource = String(item?.source || "Other Income").trim();
+    return {
+      id: String(item?.id || createId()),
+      amount: Math.max(0, Core.roundMoney(item?.amount)),
+      source: rawSource === "Other income" ? "Other Income" : (rawSource || "Other Income"),
+      date: Core.validDateKey(String(item?.date || "")) ? String(item.date) : todayKey(),
+      description: String(item?.description || ""),
+      createdAt: Number(item?.createdAt) || Date.now()
+    };
+  }
+  function normalizeFinanceBudget(item) {
+    return {
+      id: String(item?.id || createId()),
+      month: Core.validMonthKey(String(item?.month || "")) ? String(item.month) : Core.financeMonthKey(new Date()),
+      category: String(item?.category || "Total budget").trim() || "Total budget",
+      amount: Math.max(0, Core.roundMoney(item?.amount))
+    };
+  }
+  function normalizeFinanceSaving(item) {
+    return {
+      id: String(item?.id || createId()),
+      title: String(item?.title || "Savings goal").trim() || "Savings goal",
+      target: Math.max(0, Core.roundMoney(item?.target)),
+      contributed: Math.max(0, Core.roundMoney(item?.contributed)),
+      deadline: Core.validDateKey(String(item?.deadline || "")) ? String(item.deadline) : ""
+    };
+  }
+  function normalizeSavingsContribution(item) {
+    return {
+      id: String(item?.id || createId()),
+      goalId: String(item?.goalId || ""),
+      amount: Math.max(0, Core.roundMoney(item?.amount)),
+      date: Core.validDateKey(String(item?.date || "")) ? String(item.date) : todayKey(),
+      note: String(item?.note || ""),
+      createdAt: Number(item?.createdAt) || Date.now()
+    };
+  }
+  function normalizeFinanceRecurring(item) {
+    const freqs = ["Monthly", "Weekly", "Bi-weekly", "Quarterly", "Yearly", "One-time"];
+    return {
+      id: String(item?.id || createId()),
+      title: String(item?.title || "Recurring payment").trim() || "Recurring payment",
+      amount: Math.max(0, Core.roundMoney(item?.amount)),
+      category: String(item?.category || "Bills").trim() || "Bills",
+      frequency: freqs.includes(item?.frequency) ? item.frequency : "Monthly",
+      dueDate: Core.validDateKey(String(item?.dueDate || "")) ? String(item.dueDate) : todayKey(),
+      status: item?.status === "Paid" ? "Paid" : "Due",
+      description: String(item?.description || ""),
+      lastPaidDueDate: item?.lastPaidDueDate ? String(item.lastPaidDueDate) : null
+    };
+  }
+  function normalizeDocument(item) {
+    const now = new Date().toISOString();
+    const safeName = Core.sanitizeFilename(item?.name || "Untitled document", "document");
+    return {
+      id: String(item?.id || createId()),
+      name: safeName,
+      originalName: Core.sanitizeFilename(item?.originalName || safeName, safeName),
+      type: String(item?.type || "file").toLowerCase(),
+      mimeType: String(item?.mimeType || "application/octet-stream"),
+      size: Math.max(0, Number(item?.size) || 0),
+      category: ["WORK", "PERSONAL", "OTHER"].includes(item?.category) ? item.category : "OTHER",
+      folderId: item?.folderId ? String(item.folderId) : "",
+      folder: String(item?.folder || "Miscellaneous"),
+      favourite: Boolean(item?.favourite),
+      description: String(item?.description || ""),
+      tags: Array.isArray(item?.tags) ? item.tags.map(t => String(t || "").trim()).filter(Boolean) : [],
+      storageRef: String(item?.storageRef || ""),
+      uploadedAt: String(item?.uploadedAt || now),
+      modifiedAt: String(item?.modifiedAt || item?.uploadedAt || now),
+      lastAccessedAt: item?.lastAccessedAt ? String(item.lastAccessedAt) : null,
+      trashed: Boolean(item?.trashed),
+      deletedAt: item?.deletedAt ? String(item.deletedAt) : null
+    };
+  }
+
   function createId() {
     return globalThis.crypto?.randomUUID?.() || `wp-${Date.now()}-${Math.random().toString(16).slice(2)}`;
   }
@@ -176,6 +353,85 @@
 
   function saveTasks() { return writeJSON(STORAGE.tasks, tasks); }
   function saveDailyTasks() { return writeJSON(STORAGE.daily, dailyTasks); }
+  function saveFinance() {
+    return Core.writeTransaction(localStorage, [
+      [STORAGE.financeTransactions, financeData.transactions],
+      [STORAGE.financeIncome, financeData.income],
+      [STORAGE.financeBudgets, financeData.budgets],
+      [STORAGE.financeSavings, financeData.savings],
+      [STORAGE.financeSavingsContributions, financeData.savingsContributions],
+      [STORAGE.financeRecurring, financeData.recurring],
+      [STORAGE.financeCategories, financeData.categories]
+    ]).ok;
+  }
+  function saveDocuments() {
+    return Core.writeTransaction(localStorage, [
+      [STORAGE.documents, documentsData.documents],
+      [STORAGE.documentFolders, documentsData.folders],
+      [STORAGE.documentSettings, documentsData.settings]
+    ]).ok;
+  }
+  function formatBytes(bytes) { return Documents.formatBytes(bytes); }
+  function documentDate(value) { return formatDate(value, { month: "short", day: "numeric", year: "numeric" }); }
+  function formatMoney(value) { return Finance.formatMoney(value); }
+
+  function renderPagePreservingSearchFocus() {
+    const active = document.activeElement;
+    const selector = active?.dataset?.financeUi
+      ? `[data-finance-ui="${CSS.escape(active.dataset.financeUi)}"]`
+      : active?.dataset?.docUi
+        ? `[data-doc-ui="${CSS.escape(active.dataset.docUi)}"]`
+        : null;
+    const pos = typeof active?.selectionStart === "number" ? active.selectionStart : null;
+    renderPage();
+    if (selector) {
+      const next = document.querySelector(selector);
+      if (next) {
+        next.focus();
+        if (pos !== null && typeof next.setSelectionRange === "function") {
+          try { next.setSelectionRange(pos, pos); } catch (_) { /* ignore */ }
+        }
+      }
+    }
+  }
+
+  function showModal(title, bodyHTML, onSubmit = null, options = {}) {
+    if (activeModalClose) { try { activeModalClose(); } catch (_) { /* ignore */ } activeModalClose = null; }
+    modalReturnFocus = document.activeElement;
+    modalReturnDescriptor = modalReturnFocus?.dataset ? { action: modalReturnFocus.dataset.action, id: modalReturnFocus.dataset.id, date: modalReturnFocus.dataset.date } : { href: modalReturnFocus?.getAttribute?.("href") };
+    activeModalClose = typeof options.onClose === "function" ? options.onClose : null;
+    modalRoot.innerHTML = `<div class="modal-backdrop" data-action="backdrop-close"><section class="modal ${options.wide ? "modal-wide" : ""}" role="dialog" aria-modal="true" aria-labelledby="modal-title" tabindex="-1"><button type="button" class="modal-close" data-action="close-modal" aria-label="Close">×</button><h2 id="modal-title">${title}</h2>${bodyHTML}</section></div>`;
+    const form = modalRoot.querySelector("form");
+    if (form && typeof onSubmit === "function") {
+      form.addEventListener("submit", event => { event.preventDefault(); onSubmit(form); });
+    }
+    const firstInput = modalRoot.querySelector("input:not([type='hidden']), select, textarea");
+    if (firstInput && !options.wide) firstInput.focus();
+    else modalRoot.querySelector(".modal")?.focus();
+  }
+
+  const moduleCtx = {
+    escapeHTML,
+    createId,
+    todayKey,
+    showToast,
+    pageHeading,
+    statCard,
+    renderPage,
+    renderPageDebounced() {
+      clearTimeout(moduleSearchTimer);
+      moduleSearchTimer = setTimeout(renderPagePreservingSearchFocus, 140);
+    },
+    showModal,
+    closeModal,
+    getRoute: () => state.route,
+    getFinanceData: () => financeData,
+    getFinanceUI: () => state.financeUI,
+    saveFinance,
+    getDocumentsData: () => documentsData,
+    getDocumentsUI: () => state.documentsUI,
+    saveDocuments
+  };
 
   function showToast(message) {
     let toast = document.querySelector(".toast");
@@ -262,42 +518,172 @@
     });
   }
 
+  const ALL_ROUTES = ["dashboard", "tasks", "professional", "personal", "daily", "calendar", "finance", "documents", "focus", "analytics", "settings"];
+  const TASKS_HUB_ROUTES = ["tasks", "professional", "personal", "daily", "focus", "analytics"];
+  const NAV_ICONS = {
+    dashboard: '<svg class="nav-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V20h14V9.5"/><path d="M9.5 20v-6h5v6"/></svg>',
+    tasks: '<svg class="nav-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="m8.5 12 2.4 2.4 4.8-5"/></svg>',
+    calendar: '<svg class="nav-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M16 3v4M8 3v4M3 10h18"/></svg>',
+    finance: '<svg class="nav-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7a3 3 0 0 1 3-3h11v4"/><rect x="3" y="7" width="18" height="13" rx="3"/><path d="M16 13.5h2.5"/></svg>',
+    documents: '<svg class="nav-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>',
+    settings: '<svg class="nav-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-1.8-.3 1.6 1.6 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.6 1.6 0 0 0-1-1.5 1.6 1.6 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.6 1.6 0 0 0 .3-1.8 1.6 1.6 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.6 1.6 0 0 0 1.5-1 1.6 1.6 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.6 1.6 0 0 0 1.8.3h.1a1.6 1.6 0 0 0 .9-1.5V3a2 2 0 1 1 4 0v.1a1.6 1.6 0 0 0 1 1.5 1.6 1.6 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.6 1.6 0 0 0-.3 1.8v.1a1.6 1.6 0 0 0 1.5.9H21a2 2 0 1 1 0 4h-.1a1.6 1.6 0 0 0-1.5 1Z"/></svg>'
+  };
+
   const navItems = [
-    ["dashboard", "✦", "Overview"],
-    ["tasks", "✓", "Tasks"],
-    ["daily", "↻", "Routines"],
-    ["professional", "W", "Work"],
-    ["personal", "P", "Personal"],
-    ["calendar", "▦", "Schedule"],
-    ["focus", "◷", "Focus"],
-    ["analytics", "∿", "Insights"],
-    ["settings", "⚙", "Preferences"]
+    ["dashboard", "Home"],
+    ["tasks", "Tasks"],
+    ["calendar", "Calendar"],
+    ["finance", "Money"],
+    ["documents", "Files"],
+    ["settings", "Settings"]
   ];
+
+  function isNavRouteActive(navRoute, currentRoute) {
+    if (navRoute === "tasks") return TASKS_HUB_ROUTES.includes(currentRoute);
+    return navRoute === currentRoute;
+  }
+
+  function renderTasksHubTabs() {
+    const tabs = [
+      ["tasks", "All Tasks"],
+      ["professional", "Work"],
+      ["personal", "Personal"],
+      ["daily", "Daily Habits"],
+      ["focus", "Focus Timer"],
+      ["analytics", "Progress"]
+    ];
+    return `<nav class="filter-row hub-tabs" aria-label="Tasks sections">${tabs.map(([route, label]) => `<a class="filter-button hub-tab-link ${state.route === route ? "active" : ""}" href="#${route}" ${state.route === route ? 'aria-current="page"' : ""}>${label}</a>`).join("")}</nav>`;
+  }
+
+  const ONBOARDING_STEPS = [
+    {
+      title: "Welcome to WorkPilot",
+      eyebrow: "QUICK TOUR · START",
+      body: "WorkPilot brings your daily tasks, schedule, money, and private files together in one calm place. Everything is saved privately on this device — no sign-up or cloud account needed.",
+      grid: true
+    },
+    {
+      title: "Home — Your daily snapshot",
+      eyebrow: "STEP 1 OF 6",
+      body: "Home gives you a quick look at today as soon as you open WorkPilot.",
+      bullets: [
+        "Use the Quick Actions bar to add a task, log an expense, upload a file, or start a focus timer in one click.",
+        "See today's task progress, money earned and spent, upcoming bills, and recent files at a glance.",
+        "Replay this guide anytime by clicking \"Guide\" on Home or inside Settings."
+      ]
+    },
+    {
+      title: "Tasks — Everything to get done",
+      eyebrow: "STEP 2 OF 6",
+      body: "All your task tools live together under clean tabs at the top of the Tasks page:",
+      bullets: [
+        "All Tasks, Work & Personal: organize to-dos with priority, due dates, notes, and a built-in timer.",
+        "Daily Habits: repeating routines (like reading or exercise) that reset every morning while keeping your streak.",
+        "Focus Timer & Progress: run distraction-free 25-minute sessions and review your completed work and time."
+      ]
+    },
+    {
+      title: "Calendar — Plan your days",
+      eyebrow: "STEP 3 OF 6",
+      body: "See your whole schedule by Month, Week, or Day — with both tasks and events side by side.",
+      bullets: [
+        "Green entries are task due dates; gold entries are calendar events like appointments or classes.",
+        "Click any date to add a new event right on that day.",
+        "Switch between All, Work, and Personal to stay focused."
+      ]
+    },
+    {
+      title: "Money — Simple personal finance",
+      eyebrow: "STEP 4 OF 6",
+      body: "Track your money honestly from your own saved entries — with no confusing accounting jargon.",
+      bullets: [
+        "Log daily spending in Expenses and earnings in Income, using past/next buttons to browse any month.",
+        "Set monthly spending caps in Budgets (we warn you at 80% used) and track Bills that repeat.",
+        "Savings goals stay separate from expenses so they are never counted twice. Export CSV anytime in Reports."
+      ]
+    },
+    {
+      title: "Files — Your private folder locker",
+      eyebrow: "STEP 5 OF 6",
+      body: "Store PDFs, photos, bills, receipts, and Word/Excel files safely on this device inside Work, Personal, and Other folders.",
+      bullets: [
+        "Drag & drop files or click Upload files. Preview PDFs, photos, and text files right inside WorkPilot.",
+        "Deleted files go to Trash first, so you can restore them anytime.",
+        "Your files are never uploaded to cloud storage or third-party AI services."
+      ]
+    },
+    {
+      title: "Settings — Theme, alerts & backups",
+      eyebrow: "STEP 6 OF 6",
+      body: "Customize WorkPilot and keep a safe copy of your data whenever you want.",
+      bullets: [
+        "Switch between warm light mode and dark mode, or turn on optional desktop timer alerts.",
+        "Adjust the maximum file upload size (1–50 MB) right from Settings or inside Files.",
+        "Download a full JSON backup anytime — restoring defaults to safe Merge so existing data is protected."
+      ]
+    }
+  ];
+
+  function openOnboardingModal(step = 0) {
+    const safeStep = Math.max(0, Math.min(ONBOARDING_STEPS.length - 1, step));
+    const info = ONBOARDING_STEPS[safeStep];
+    const isFirst = safeStep === 0;
+    const isLast = safeStep === ONBOARDING_STEPS.length - 1;
+    const sectionsOverview = info.grid ? `<div class="onboarding-grid">
+      <div><strong>Home</strong><span>Daily snapshot & quick actions</span></div>
+      <div><strong>Tasks</strong><span>To-dos, Work, Personal, Habits, Timer & Progress</span></div>
+      <div><strong>Calendar</strong><span>Month, week & day schedule</span></div>
+      <div><strong>Money</strong><span>Expenses, income, budgets, savings & bills</span></div>
+      <div><strong>Files</strong><span>Private folders, upload, preview & Trash</span></div>
+      <div><strong>Settings</strong><span>Theme, alerts, upload limit & backups</span></div>
+    </div>` : "";
+    const bulletsHTML = info.bullets ? `<ul class="onboarding-list">${info.bullets.map(b => `<li>${escapeHTML(b)}</li>`).join("")}</ul>` : "";
+    const dots = ONBOARDING_STEPS.map((_, idx) => `<button type="button" class="tour-dot ${idx === safeStep ? "active" : ""}" data-tour-step="${idx}" aria-label="Go to step ${idx + 1} of ${ONBOARDING_STEPS.length}"></button>`).join("");
+    const body = `<div class="onboarding-body">
+      <p class="eyebrow">${escapeHTML(info.eyebrow)}</p>
+      <p class="onboarding-lead">${escapeHTML(info.body)}</p>
+      ${sectionsOverview}
+      ${bulletsHTML}
+      <div class="tour-dots" role="group" aria-label="Tour progress">${dots}</div>
+      <div class="modal-actions onboarding-actions">
+        <button type="button" class="button ghost" data-action="finish-tour">Skip tour</button>
+        <div class="finance-row-actions">
+          ${!isFirst ? `<button type="button" class="button secondary" data-tour-step="${safeStep - 1}">Back</button>` : ""}
+          ${isLast
+            ? `<button type="button" class="button" data-action="finish-tour">Start using WorkPilot</button>`
+            : `<button type="button" class="button" data-tour-step="${safeStep + 1}">${isFirst ? "Take quick tour" : "Next"}</button>`}
+        </div>
+      </div>
+    </div>`;
+    showModal(escapeHTML(info.title), body, null, {
+      onClose: () => { writeJSON(STORAGE.onboardingSeen, true); }
+    });
+  }
 
   function renderShell() {
     app.innerHTML = `
       <div class="app-shell">
         <aside class="sidebar">
-          <a class="brand" href="#dashboard" aria-label="WorkPilot dashboard">
+          <a class="brand" href="#dashboard" aria-label="WorkPilot home">
             <span class="brand-mark" aria-hidden="true">W</span>
             <span class="brand-copy"><span class="brand-name">WorkPilot</span><span class="brand-tagline">Take Control. Get Things Done.</span></span>
           </a>
-          <p class="nav-label">Workspace</p>
+          <p class="nav-label">Menu</p>
           <nav class="side-nav" aria-label="Main navigation">
-            ${navItems.map(([route, symbol, label]) => `
-              <a class="nav-link ${state.route === route ? "active" : ""}" href="#${route}" aria-label="${label}" ${state.route === route ? 'aria-current="page"' : ""}>
-                <span class="nav-symbol" aria-hidden="true">${symbol}</span><span class="nav-text">${label}</span>
+            ${navItems.map(([route, label]) => `
+              <a class="nav-link ${isNavRouteActive(route, state.route) ? "active" : ""}" href="#${route}" aria-label="${label}" ${isNavRouteActive(route, state.route) ? 'aria-current="page"' : ""}>
+                <span class="nav-symbol" aria-hidden="true">${NAV_ICONS[route]}</span><span class="nav-text">${label}</span>
               </a>`).join("")}
           </nav>
           <div class="sidebar-bottom"><div class="local-status"><span class="local-dot"></span><span>Saved on this device</span></div></div>
         </aside>
         <main class="main-area">
           <header class="topbar">
-            <div class="topbar-title" id="topbar-title">Workspace overview</div>
+            <div class="topbar-title" id="topbar-title">Home</div>
             <div class="topbar-actions">
-              <div class="search-wrap"><input id="global-search" type="search" aria-label="Search tasks, routines, and events" placeholder="Search tasks, routines, events" autocomplete="off" value="${escapeHTML(state.search)}">${state.search ? '<button class="search-clear" type="button" data-action="clear-search" aria-label="Clear search">Clear</button>' : ""}</div>
-              <button class="icon-button" type="button" data-action="theme" aria-label="Toggle light and dark mode" title="Toggle theme">${state.theme === "dark" ? "☀" : "☾"}</button>
-              <div class="profile-chip" title="Local workspace profile" aria-label="WorkPilot workspace">WP</div>
+              <div class="search-wrap"><input id="global-search" type="search" aria-label="Search tasks, habits, events, and files" placeholder="Search anything…" autocomplete="off" value="${escapeHTML(state.search)}">${state.search ? '<button class="search-clear" type="button" data-action="clear-search" aria-label="Clear search">Clear</button>' : ""}</div>
+              <button class="icon-button" type="button" data-action="theme" aria-label="Toggle light and dark mode" title="Toggle light/dark mode">${state.theme === "dark" ? "☀" : "☾"}</button>
+              <div class="profile-chip" title="Saved locally on this device" aria-label="WorkPilot local workspace">WP</div>
             </div>
           </header>
           <div class="content" id="page-content"></div>
@@ -351,7 +737,7 @@
     const routines=activeRoutinesForDate();
     const done=routines.filter(task=>isDailyDone(task)).length;
     const todayValue=today.total?`${today.completed} done / ${today.pending} pending`:'No tasks due';
-    return `<section class="stats-grid" aria-label="Workspace statistics">${statCard("D","Today's tasks",todayValue,"gold")}${statCard("T","Time tracked",formatDuration(tracked),"blue")}${statCard("R","Routines today",`${done}/${routines.length}`)}</section>`;
+    return `<section class="stats-grid" aria-label="Workspace statistics">${statCard("D","Tasks today",todayValue,"gold")}${statCard("T","Time tracked",formatDuration(tracked),"blue")}${statCard("R","Daily habits today",`${done}/${routines.length}`)}</section>`;
   }
 
   function taskRow(task) {
@@ -385,13 +771,13 @@
 
   function renderTasksPage(category = "all") {
     const list = category === "all" ? tasks : tasks.filter(task => task.category === category);
-    const title = category === "all" ? "My Tasks" : `${category} Tasks`;
+    const title = category === "all" ? "All Tasks" : category === "Professional" ? "Work Tasks" : "Personal Tasks";
     const description = category === "all"
-      ? "Every task, organized by priority and due date."
+      ? "Every to-do in one list. Use the tabs below to switch between Work, Personal, Daily Habits, Focus Timer, and Progress."
       : category === "Personal"
-        ? "Keep personal plans, routines and commitments together."
-        : "Keep office work, deliverables and deadlines organized.";
-    return pageHeading(category === "all" ? "TASK MANAGEMENT" : `${category.toUpperCase()} WORKSPACE`, title, description, button("New task", "new-task")) + renderTaskPanel(list, title);
+        ? "Personal plans, errands, and commitments kept neatly together."
+        : "Office work, deliverables, and deadlines kept neatly together.";
+    return pageHeading("TASKS", title, description, button("＋ New task", "new-task")) + renderTasksHubTabs() + renderTaskPanel(list, title);
   }
 
   function categoryProgress(category) {
@@ -403,13 +789,51 @@
   function renderDashboard(){
     const professional=categoryProgress("Professional");const personal=categoryProgress("Personal");
     const today=formatDate(new Date(),{weekday:"long",month:"long",day:"numeric",year:"numeric"});
+    const todayStr=todayKey();
+    const currentMonth=Core.financeMonthKey(new Date());
     const list=visibleTasks(tasks).slice(0,7);const overdue=tasks.filter(task=>isOverdue(task)).length;
     const nextTask=sortedTasks(tasks.filter(task=>!task.completed))[0];
-    const nextTaskCopy=nextTask?`Next up: <strong>${escapeHTML(nextTask.title)}</strong>`:"You are clear for now. Add a task when something comes up.";
-    return `<div class="dashboard-page">${pageHeading("WORKSPACE OVERVIEW","Good to see you.",`${today} | Here's your personal and professional progress.`,button("New task","new-task"))}${renderHero()}${renderStats()}
+    const nextTaskCopy=nextTask?`Next up: <strong>${escapeHTML(nextTask.title)}</strong>`:"You are all caught up! Add a task whenever something comes up.";
+    const finance=Core.financeTotals(financeData.transactions,financeData.income,currentMonth);
+    const totalBudgetItem=financeData.budgets.find(b=>b.month===currentMonth&&b.category==="Total budget");
+    const budgetRemaining=totalBudgetItem?Core.roundMoney(totalBudgetItem.amount-finance.expenses):finance.remaining;
+    const budgetExceeded=Boolean(totalBudgetItem&&finance.expenses>totalBudgetItem.amount);
+    const todayExpenses=Core.sumMoney(financeData.transactions.filter(item=>item.date===todayStr).map(item=>item.amount));
+    const upcomingPayments=financeData.recurring.filter(item=>item.status!=="Paid").sort((a,b)=>a.dueDate.localeCompare(b.dueDate)).slice(0,3);
+    const activeDocs=documentsData.documents.filter(item=>!item.trashed);
+    const recentDocs=activeDocs.slice().sort((a,b)=>new Date(b.uploadedAt)-new Date(a.uploadedAt)).slice(0,4);
+    const favDocs=activeDocs.filter(item=>item.favourite).slice(0,4);
+    const docListToShow=state.homeDocTab==="favourites"?favDocs:recentDocs;
+    const renderDashDocList=(items,empty)=>items.length?items.map(item=>`<button type="button" class="document-mini doc-mini-btn" data-action="preview-document" data-id="${escapeHTML(item.id)}"><span class="file-badge">${escapeHTML(item.type.toUpperCase())}</span><div><strong>${escapeHTML(item.name)}</strong><span>${escapeHTML(item.category==="WORK"?"Work":item.category==="PERSONAL"?"Personal":"Other")} · ${formatBytes(item.size)}</span></div></button>`).join(""):`<div class="empty-state empty-state-compact">${empty}</div>`;
+    return `<div class="dashboard-page">${pageHeading("HOME","Good to see you.",`${today} · Your tasks, schedule, money and files in one place.`,`<div class="page-actions">${button("Guide","open-tour","secondary")}${button("＋ New task","new-task")}</div>`)}${renderHero()}
+        <section class="home-quick-actions" aria-label="Quick actions">
+          <button type="button" class="quick-action-btn" data-action="new-task"><strong>＋ Add Task</strong><span>Create a to-do</span></button>
+          <button type="button" class="quick-action-btn" data-action="quick-add-expense"><strong>₹ Log Expense</strong><span>Record spending</span></button>
+          <button type="button" class="quick-action-btn" data-action="quick-open-files"><strong>↑ Upload File</strong><span>Save privately</span></button>
+          <a class="quick-action-btn" href="#focus"><strong>▶ Focus Timer</strong><span>Start 25 min</span></a>
+        </section>
+        ${renderStats()}
+        <section class="dashboard-finance-widgets" aria-label="Money at a glance">
+          <a class="widget-tile" href="#finance"><span>Income this month</span><strong class="money-positive">${formatMoney(finance.income)}</strong><small class="tile-hint">Money earned</small></a>
+          <a class="widget-tile" href="#finance"><span>Spent this month</span><strong>${formatMoney(finance.expenses)}</strong><small class="tile-hint">Total expenses</small></a>
+          <a class="widget-tile ${budgetExceeded?"danger":""}" href="#finance"><span>${totalBudgetItem?(budgetExceeded?"Over monthly budget":"Budget left"):"Money left (Net)"}</span><strong>${formatMoney(budgetRemaining)}</strong><small class="tile-hint">${totalBudgetItem?"Cap minus spent":"Earned minus spent"}</small></a>
+          <a class="widget-tile" href="#finance"><span>Spent today</span><strong>${formatMoney(todayExpenses)}</strong><small class="tile-hint">Click to open Money</small></a>
+        </section>
+        <div class="dashboard-module-grid">
+          <section class="panel"><div class="panel-heading"><div><h2>Your Files</h2><p>${activeDocs.length} saved · ${activeDocs.filter(i=>i.favourite).length} favourites</p></div><a class="small-button" href="#documents">Open Files</a></div>
+            <div class="filter-row" role="group" aria-label="Files preview tab">
+              <button type="button" class="filter-button ${state.homeDocTab==="recent"?"active":""}" data-home-doc-tab="recent">Recent</button>
+              <button type="button" class="filter-button ${state.homeDocTab==="favourites"?"active":""}" data-home-doc-tab="favourites">Favourites</button>
+            </div>
+            ${renderDashDocList(docListToShow,state.homeDocTab==="favourites"?"No favourite files yet. Open Files and star the ones you need often.":"No files uploaded yet. Click Upload File above to add your first document.")}
+          </section>
+          <section class="panel"><div class="panel-heading"><div><h2>Upcoming Bills</h2><p>Repeating payments coming up</p></div><button type="button" class="small-button" data-action="open-recurring">Open Bills</button></div>
+            ${upcomingPayments.length?upcomingPayments.map(item=>{const isLate=item.dueDate<todayStr;return `<div class="finance-row"><div class="finance-row-main"><strong>${escapeHTML(item.title)} ${isLate?'<span class="finance-badge danger">Overdue</span>':""}</strong><span>${escapeHTML(item.category)} · Due ${escapeHTML(item.dueDate)}</span></div><strong>${formatMoney(item.amount)}</strong></div>`;}).join(""):'<div class="empty-state">No upcoming bills tracked yet. Add rent, Wi-Fi, or subscriptions under Money → Bills.</div>'}
+          </section>
+        </div>
         <section class="dashboard-status" aria-label="Today's status"><div class="status-lead"><span class="status-kicker">TODAY'S STATUS</span><span>${nextTaskCopy}</span></div><div class="status-metrics"><span class="${overdue?"status-alert":""}"><strong>${overdue}</strong> overdue</span></div></section>
-        <div class="dashboard-grid"><section class="panel"><div class="panel-heading"><div><h2>Priority tasks</h2><p>Your next actions, in one place.</p></div><a class="muted-copy" href="#tasks">View all</a></div>${renderFilterButtons()}<div class="task-list">${list.length?list.map(taskRow).join(""):'<div class="empty-state">No tasks yet. Add your first task.</div>'}</div><button class="quick-add" type="button" data-action="new-task">Add a task</button></section>
-          <aside class="panel focus-areas"><div class="panel-heading"><div><h2>Focus areas</h2><p>Personal and professional balance.</p></div></div><div class="category-line"><strong>Professional</strong><span>${professional.percent}% | ${professional.total} tasks</span></div><div class="mini-bar"><span style="width:${professional.percent}%"></span></div><div class="category-line"><strong>Personal</strong><span>${personal.percent}% | ${personal.total} tasks</span></div><div class="mini-bar"><span style="width:${personal.percent}%"></span></div><div class="note-card"><strong>Make time visible.</strong><br>Start a timer when you begin a task. WorkPilot keeps the tracked time with that task.</div></aside>
+        <div class="dashboard-grid"><section class="panel"><div class="panel-heading"><div><h2>Priority tasks</h2><p>Your next actions, sorted by urgency.</p></div><a class="small-button" href="#tasks">Open Tasks</a></div>${renderFilterButtons()}<div class="task-list">${list.length?list.map(taskRow).join(""):'<div class="empty-state">No tasks yet. Click "Add a task" below to plan your day.</div>'}</div><button class="quick-add" type="button" data-action="new-task">＋ Add a task</button></section>
+          <aside class="panel focus-areas"><div class="panel-heading"><div><h2>Work vs Personal</h2><p>Keep life and work balanced.</p></div></div><div class="category-line"><strong>Work</strong><span>${professional.percent}% · ${professional.total} tasks</span></div><div class="mini-bar"><span style="width:${professional.percent}%"></span></div><div class="category-line"><strong>Personal</strong><span>${personal.percent}% · ${personal.total} tasks</span></div><div class="mini-bar"><span style="width:${personal.percent}%"></span></div><div class="note-card"><strong>New here?</strong><br>Click <strong>Guide</strong> at the top anytime for a quick 1-minute tour of all 6 sections.</div></aside>
         </div></div>`;
   }
 
@@ -434,16 +858,16 @@
     const source = dailyTasks.filter(task => state.dailyView === "archived" ? task.archived : state.dailyView === "paused" ? task.paused && !task.archived : !task.paused && !task.archived);
     const list = [...source].filter(task => !search || task.title.toLowerCase().includes(search)).sort((a, b) => Number(isDailyDone(a)) - Number(isDailyDone(b)) || a.createdAt - b.createdAt);
     const days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    return pageHeading("REPEATING ROUTINES", "Daily Tasks", "Build consistency with routines on the days you choose.", button("Add routine", "new-daily")) + `
-        <section class="panel"><div class="panel-heading"><div><h2>Today's routine <span class="muted-copy">${scheduled.length}</span></h2><p>Completion checkmarks reset at local midnight; your history stays saved.</p></div><span class="muted-copy">${dailyStreak()} day streak</span></div>
-          <div class="daily-progress"><span style="width:${percent}%"></span></div><p class="muted-copy">${completed} of ${scheduled.length} scheduled completed; ${percent}%</p>
-          <div class="routine-tabs" role="group" aria-label="Routine status">${["active", "paused", "archived"].map(view => `<button type="button" class="filter-button ${state.dailyView === view ? "active" : ""}" data-routine-view="${view}" aria-pressed="${state.dailyView === view}">${view[0].toUpperCase()}${view.slice(1)}</button>`).join("")}</div>
+    return pageHeading("TASKS", "Daily Habits", "Repeating routines that reset every morning while keeping your streak and history saved.", button("＋ Add habit", "new-daily")) + renderTasksHubTabs() + `
+        <section class="panel"><div class="panel-heading"><div><h2>Today's habits <span class="muted-copy">${scheduled.length}</span></h2><p>Check them off as you go. Completed days stay saved even after midnight reset.</p></div><span class="finance-badge ok">${dailyStreak()} day streak</span></div>
+          <div class="daily-progress"><span style="width:${percent}%"></span></div><p class="muted-copy">${completed} of ${scheduled.length} scheduled done today (${percent}%)</p>
+          <div class="routine-tabs" role="group" aria-label="Habit status">${["active", "paused", "archived"].map(view => `<button type="button" class="filter-button ${state.dailyView === view ? "active" : ""}" data-routine-view="${view}" aria-pressed="${state.dailyView === view}">${view[0].toUpperCase()}${view.slice(1)}</button>`).join("")}</div>
           <div class="task-list">${list.length ? list.map(task => {
             const checked = isDailyDone(task);
             const schedule = task.daysOfWeek.length === 7 ? "Every day" : task.daysOfWeek.map(day => days[day]).join(", ") || "No days selected";
-            return `<article class="task-row ${checked ? "done" : ""}"><button class="check-button ${checked ? "checked" : ""}" type="button" data-action="toggle-daily" data-id="${escapeHTML(task.id)}" aria-label="${checked ? "Uncheck" : "Complete"} ${escapeHTML(task.title)} today" ${task.paused || task.archived || !task.daysOfWeek.includes(new Date().getDay()) ? "disabled" : ""}>${checked ? "&#10003;" : ""}</button><div class="task-row-main"><span class="task-row-title">${escapeHTML(task.title)}</span><div class="task-meta"><span>${checked ? "Completed today" : escapeHTML(schedule)}</span><span>${task.completedDates.length} completed days recorded</span></div></div><div class="task-actions"><button class="small-button" type="button" data-action="toggle-routine-paused" data-id="${escapeHTML(task.id)}" ${task.archived ? "disabled" : ""}>${task.archived ? "Archived" : task.paused ? "Resume" : "Pause"}</button><button class="small-button" type="button" data-action="toggle-routine-archived" data-id="${escapeHTML(task.id)}">${task.archived ? "Restore" : "Archive"}</button><button class="small-button icon-only" type="button" data-action="edit-daily" data-id="${escapeHTML(task.id)}" aria-label="Edit ${escapeHTML(task.title)}">Edit</button><button class="small-button icon-only" type="button" data-action="delete-daily" data-id="${escapeHTML(task.id)}" aria-label="Delete ${escapeHTML(task.title)}">Delete</button></div></article>`;
-          }).join("") : `<div class="empty-state">${search ? "No routines match your search." : state.dailyView === "active" ? "No active routines. Add one you want to repeat." : `No ${state.dailyView} routines.`}</div>`}</div>
-          ${state.dailyView === "active" ? '<button class="quick-add" type="button" data-action="new-daily">? Add a routine</button>' : ""}
+            return `<article class="task-row ${checked ? "done" : ""}"><button class="check-button ${checked ? "checked" : ""}" type="button" data-action="toggle-daily" data-id="${escapeHTML(task.id)}" aria-label="${checked ? "Uncheck" : "Complete"} ${escapeHTML(task.title)} today" ${task.paused || task.archived || !task.daysOfWeek.includes(new Date().getDay()) ? "disabled" : ""}>${checked ? "&#10003;" : ""}</button><div class="task-row-main"><span class="task-row-title">${escapeHTML(task.title)}</span><div class="task-meta"><span>${checked ? "Completed today" : escapeHTML(schedule)}</span><span>${task.completedDates.length} completed days recorded</span></div></div><div class="task-actions"><button class="small-button" type="button" data-action="toggle-routine-paused" data-id="${escapeHTML(task.id)}" ${task.archived ? "disabled" : ""}>${task.archived ? "Archived" : task.paused ? "Resume" : "Pause"}</button><button class="small-button" type="button" data-action="toggle-routine-archived" data-id="${escapeHTML(task.id)}">${task.archived ? "Restore" : "Archive"}</button><button class="small-button" type="button" data-action="edit-daily" data-id="${escapeHTML(task.id)}" aria-label="Edit ${escapeHTML(task.title)}">Edit</button><button class="small-button" type="button" data-action="delete-daily" data-id="${escapeHTML(task.id)}" aria-label="Delete ${escapeHTML(task.title)}">Delete</button></div></article>`;
+          }).join("") : `<div class="empty-state">${search ? "No habits match your search." : state.dailyView === "active" ? "No daily habits yet. Add one like \"Drink water\", \"Exercise\", or \"Read 20 minutes\"." : `No ${state.dailyView} habits.`}</div>`}</div>
+          ${state.dailyView === "active" ? '<button class="quick-add" type="button" data-action="new-daily">＋ Add a daily habit</button>' : ""}
         </section>`;
   }
 
@@ -469,7 +893,7 @@
   }
 
   function calendarFilterButtons() {
-    return `<div class="filter-row calendar-filters" role="group" aria-label="Filter calendar by workspace">${["all", "Professional", "Personal"].map(filter => `<button type="button" class="filter-button ${state.calendarFilter === filter ? "active" : ""}" data-calendar-filter="${filter}" aria-pressed="${state.calendarFilter === filter}">${filter === "all" ? "All" : filter}</button>`).join("")}</div>`;
+    return `<div class="filter-row calendar-filters" role="group" aria-label="Filter calendar">${[["all", "All"], ["Professional", "Work"], ["Personal", "Personal"]].map(([filter, label]) => `<button type="button" class="filter-button ${state.calendarFilter === filter ? "active" : ""}" data-calendar-filter="${filter}" aria-pressed="${state.calendarFilter === filter}">${label}</button>`).join("")}</div>`;
   }
 
   function renderMonthCalendar() {
@@ -547,10 +971,10 @@
       title = `${formatDate(start)} – ${formatDate(end, { month: "short", day: "numeric", year: "numeric" })}`;
     } else title = formatDate(state.calendarDate, { weekday: "long", month: "long", day: "numeric", year: "numeric" });
     const calendarContent = state.calendarMode === "month" ? renderMonthCalendar() : state.calendarMode === "week" ? renderWeekCalendar() : renderDayAgenda();
-    return pageHeading("PLAN AHEAD", "Calendar", "Keep professional commitments and personal plans in one view.", button("＋ New event", "new-event")) + `
-      <section class="panel"><div class="calendar-toolbar"><div class="calendar-nav"><button type="button" data-action="calendar-prev" aria-label="Previous">‹</button><button type="button" data-action="calendar-today">Today</button><button type="button" data-action="calendar-next" aria-label="Next">›</button></div><h2>${title}</h2>${calendarModeButtons()}</div>
+    return pageHeading("CALENDAR", "Calendar", "See your task deadlines and events together by month, week, or day.", button("＋ New event", "new-event")) + `
+      <section class="panel"><div class="calendar-toolbar"><div class="calendar-nav"><button type="button" data-action="calendar-prev" aria-label="Previous">‹ Prev</button><button type="button" data-action="calendar-today">Today</button><button type="button" data-action="calendar-next" aria-label="Next">Next ›</button></div><h2>${title}</h2>${calendarModeButtons()}</div>
         ${calendarFilterButtons()}${calendarContent}
-        <p class="muted-copy">Green entries are task due dates. Gold entries are calendar events. Select a date to add an event.</p>
+        <p class="muted-copy"><strong>Tip:</strong> Green items are task due dates. Gold items are calendar events. Click any day number to add an event.</p>
       </section>`;
   }
 
@@ -580,12 +1004,15 @@
     const remaining = getFocusRemaining();
     const minutes = Math.floor(remaining / 60); const seconds = remaining % 60;
     const label = state.focusMode === "focus" ? "Focus session" : state.focusMode === "short" ? "Short break" : state.focusMode === "long" ? "Long break" : "Custom session";
-    return pageHeading("PROTECT YOUR ATTENTION", "Focus Timer", "Work in focused intervals and give yourself time to reset.") + `
+    return pageHeading("TASKS", "Focus Timer", "Work distraction-free in timed sessions and take short breaks in between.") + renderTasksHubTabs() + `
         <section class="panel focus-panel"><div class="focus-mode">${["focus", "short", "long"].map(mode => `<button class="filter-button ${state.focusMode === mode ? "active" : ""}" type="button" data-focus-mode="${mode}" aria-pressed="${state.focusMode === mode}">${mode === "focus" ? "Focus - 25 min" : mode === "short" ? "Short break - 5 min" : "Long break - 15 min"}</button>`).join("")}</div>
           <label class="custom-duration">Custom minutes<input id="custom-focus-minutes" type="number" min="1" max="180" step="1" value="${state.focusCustomDurationSeconds / 60}" aria-label="Custom focus duration in minutes"><button class="filter-button ${state.focusMode === "custom" ? "active" : ""}" type="button" data-action="apply-custom-focus" aria-pressed="${state.focusMode === "custom"}">Use custom duration</button></label>
           <p class="eyebrow">${label.toUpperCase()}</p><div class="focus-clock" id="focus-clock" role="timer" aria-label="${minutes} minutes and ${seconds} seconds remaining">${pad(minutes)}:${pad(seconds)}</div><div class="focus-controls"><button class="button" type="button" data-action="focus-toggle">${state.focusRunning ? "Pause timer" : remaining === 0 ? "Start again" : state.focusRemaining < focusDuration(state.focusMode) ? "Resume timer" : "Start timer"}</button><button class="button secondary" type="button" data-action="focus-reset">Reset</button></div>
-          <p class="muted-copy">Your focus session is saved on this device and reconciles from its end time after reopening.</p></section>`;
+          <p class="muted-copy">Your timer keeps running accurately even if you switch tabs or reopen WorkPilot later.</p></section>`;
   }
+
+  function renderFinancePage() { return Finance.renderPage(moduleCtx); }
+  function renderDocumentsPage() { return Documents.renderPage(moduleCtx); }
 
   function renderAnalyticsPage() {
     const completed = tasks.filter(task => task.completed);
@@ -605,29 +1032,34 @@
     const compared = tasks.filter(task => task.estimateMinutes).map(task => `<tr><th scope="row">${escapeHTML(task.title)}</th><td>${formatEstimate(task.estimateMinutes)}</td><td>${formatDuration(task.elapsedSeconds)}</td></tr>`).join("");
     const recentSessions = tasks.flatMap(task => task.timeSessions.map(session => ({ title: task.title, ...session }))).sort((a, b) => new Date(b.endAt) - new Date(a.endAt)).slice(0, 8);
     const sessionRows = recentSessions.map(session => `<tr><th scope="row">${escapeHTML(session.title)}</th><td>${formatDate(session.endAt, { month: "short", day: "numeric", year: "numeric" })}</td><td>${formatDuration(session.seconds)}</td></tr>`).join("");
-    return pageHeading("YOUR WORK PATTERNS", "Analytics", "Weekly, monthly, and all-time summaries from locally stored sessions.") + `<div class="analytics-grid">
+    return pageHeading("TASKS", "Progress & Stats", "See how much you completed and how much time you tracked.") + renderTasksHubTabs() + `<div class="analytics-grid">
           ${card("Overall completion", `${completionRate}%`, `${completed.length} of ${tasks.length} tasks completed`)}
-          ${card("Total tracked time", formatDuration(totalTracked), "Across all professional and personal tasks")}
+          ${card("Total tracked time", formatDuration(totalTracked), "Across all work and personal tasks")}
           ${card("This week", formatDuration(periodTracked(weekStart)), `${weekCompleted} tasks completed this week`)}
           ${card("This month", formatDuration(periodTracked(monthStart)), `${monthCompleted} tasks completed this month`)}
-          ${card("Professional tasks", `${professional.filter(task => task.completed).length}/${professional.length}`, "Completed / total")}
+          ${card("Work tasks", `${professional.filter(task => task.completed).length}/${professional.length}`, "Completed / total")}
           ${card("Personal tasks", `${personal.filter(task => task.completed).length}/${personal.length}`, "Completed / total")}
-          ${card("Today's routines", `${routinesDone}/${routines.length}`, "Scheduled routine check-ins for today")}
-          ${card("Routine streak", `${dailyStreak()} days`, "Consecutive days with at least one routine completed")}
-          ${card("Estimate vs actual", `${formatDuration(estimated)} / ${formatDuration(actual)}`, "Estimated total / tracked total for tasks with estimates")}
-        </div><section class="panel" style="margin-top:16px"><div class="panel-heading"><div><h2>Estimate versus actual</h2><p>Tracked time compared with each task estimate.</p></div></div>${compared ? `<div class="table-scroll"><table class="comparison-table"><thead><tr><th scope="col">Task</th><th scope="col">Estimate</th><th scope="col">Tracked</th></tr></thead><tbody>${compared}</tbody></table></div>` : '<div class="empty-state">Add estimates to tasks to compare planned and tracked time.</div>'}</section><section class="panel" style="margin-top:16px"><div class="panel-heading"><div><h2>Recent time sessions</h2><p>Saved task timer sessions from this device.</p></div></div>${sessionRows ? `<div class="table-scroll"><table class="comparison-table"><thead><tr><th scope="col">Task</th><th scope="col">Date</th><th scope="col">Time</th></tr></thead><tbody>${sessionRows}</tbody></table></div>` : '<div class="empty-state">Start a task timer to build a local session history.</div>'}</section>`;
+          ${card("Today's habits", `${routinesDone}/${routines.length}`, "Scheduled daily habits checked off today")}
+          ${card("Habit streak", `${dailyStreak()} days`, "Days in a row with at least one habit done")}
+          ${card("Planned vs actual time", `${formatDuration(estimated)} / ${formatDuration(actual)}`, "Estimated total / tracked total")}
+        </div><section class="panel" style="margin-top:16px"><div class="panel-heading"><div><h2>Planned vs actual time</h2><p>Compare your task estimates with real tracked time.</p></div></div>${compared ? `<div class="table-scroll"><table class="comparison-table"><thead><tr><th scope="col">Task</th><th scope="col">Planned</th><th scope="col">Tracked</th></tr></thead><tbody>${compared}</tbody></table></div>` : '<div class="empty-state">Add time estimates when creating a task to compare planned and actual time here.</div>'}</section><section class="panel" style="margin-top:16px"><div class="panel-heading"><div><h2>Recent timer sessions</h2><p>Saved task timer history from this device.</p></div></div>${sessionRows ? `<div class="table-scroll"><table class="comparison-table"><thead><tr><th scope="col">Task</th><th scope="col">Date</th><th scope="col">Time</th></tr></thead><tbody>${sessionRows}</tbody></table></div>` : '<div class="empty-state">Click Start on any task to begin tracking time and build your history.</div>'}</section>`;
   }
 
   function renderSettingsPage() {
     const notificationsAvailable = "Notification" in window;
-    const notificationStatus = !notificationsAvailable ? "Browser notifications are not supported here." : Notification.permission === "granted" ? "Desktop notifications are enabled." : Notification.permission === "denied" ? "Desktop notifications are blocked in browser settings." : "Desktop notifications are optional; in-app alerts always work.";
-    return pageHeading("WORKSPACE PREFERENCES", "Settings", "Manage appearance and keep a portable backup of your data.") + `
+    const notificationStatus = !notificationsAvailable ? "Browser alerts are not supported on this device." : Notification.permission === "granted" ? "Desktop alerts are turned on." : Notification.permission === "denied" ? "Desktop alerts are blocked in your browser settings." : "Optional: turn on browser alerts when a Focus Timer ends. In-app messages always work.";
+    const maxMB = Math.round((documentsData.settings.maxUploadBytes || 10 * 1024 * 1024) / (1024 * 1024));
+    return pageHeading("SETTINGS", "Settings", "Customize how WorkPilot looks, alerts you, and saves backups.") + `
         <div class="settings-grid">
-          <section class="panel"><div class="panel-heading"><div><h2>Appearance</h2><p>Choose a comfortable workspace theme.</p></div></div><p>WorkPilot uses warm cream, forest green and muted gold in light mode.</p><button class="button secondary" type="button" data-action="theme">Switch to ${state.theme === "dark" ? "light" : "dark"} mode</button></section>
-          <section class="panel"><div class="panel-heading"><div><h2>Backup and restore</h2><p>Download a copy of your local workspace or restore one.</p></div></div><p>Your backup includes tasks, daily routines and calendar events.</p><button class="button" type="button" data-action="export">Download JSON backup</button> <label class="button secondary file-label" for="import-file">Import JSON backup</label><input id="import-file" type="file" accept="application/json" hidden></section>
-          <section class="panel"><div class="panel-heading"><div><h2>Focus notifications</h2><p>Get an optional browser alert when a focus session ends.</p></div></div><p>${notificationStatus}</p>${notificationsAvailable && Notification.permission === "default" ? '<button class="button secondary" type="button" data-action="enable-notifications">Enable desktop notifications</button>' : ""}</section>
+          <section class="panel"><div class="panel-heading"><div><h2>Look & Theme</h2><p>Choose a comfortable colour theme.</p></div></div><p>Switch between warm light mode and calm dark mode anytime.</p><button class="button secondary" type="button" data-action="theme">Switch to ${state.theme === "dark" ? "light" : "dark"} mode</button></section>
+          <section class="panel"><div class="panel-heading"><div><h2>Reminders & Focus</h2><p>Alerts when a Focus Timer finishes.</p></div></div><p>${notificationStatus}</p>${notificationsAvailable && Notification.permission === "default" ? '<button class="button secondary" type="button" data-action="enable-notifications">Turn on desktop alerts</button>' : ""}</section>
+          <section class="panel"><div class="panel-heading"><div><h2>File Upload Limit</h2><p>Maximum size per uploaded file in Files.</p></div></div><form id="settings-upload-limit-form" class="settings-inline-form"><label class="form-field">Max file size (MB)<input name="maxUploadMB" type="number" min="1" max="50" step="1" required value="${maxMB}"></label><button type="submit" class="button secondary">Save limit</button></form><p class="muted-copy">Current limit: ${maxMB} MB (you can choose 1–50 MB).</p></section>
+          <section class="panel"><div class="panel-heading"><div><h2>Getting Started</h2><p>New to WorkPilot or want a refresher?</p></div></div><p>Replay the short 1-minute welcome guide explaining all 6 sections.</p><button class="button secondary" type="button" data-action="open-tour">Replay welcome tour</button></section>
         </div>
-        <section class="panel"><h2>Local data storage</h2><p class="muted-copy">This version stores data in this browser on this device. It does not sync across devices or use a cloud account. Keep a regular backup before clearing browser data.</p><p class="muted-copy">Existing tasks and routines saved by your earlier Workday Garden version remain under their original storage keys.</p></section>`;
+        <section class="panel"><div class="panel-heading"><div><h2>Backup & Restore</h2><p>Keep a safe copy of everything on your computer or phone.</p></div></div><p class="muted-copy" style="margin-top:0">Your backup file saves tasks, daily habits, calendar events, money records, and uploaded files (including the actual file contents). Restoring defaults to <strong>Merge safely</strong> so existing data is never overwritten by mistake.</p><div class="page-actions"><button class="button" type="button" data-action="export">Download backup file</button> <label class="button secondary file-label" for="import-file">Restore from backup</label><input id="import-file" type="file" accept="application/json" hidden></div></section>
+        <section class="panel"><h2>Privacy & Storage</h2><p class="muted-copy">Everything stays privately in this browser on this device. There is no cloud sync, no account, and nothing is sent to AI services. Download a backup before clearing your browser data.</p>
+          <details class="disclosure-panel" style="margin-top:10px"><summary>Technical storage details</summary><div class="disclosure-body"><p class="muted-copy" style="margin:0">Tasks, habits, events, finance data, and folder metadata are stored in browser <code>localStorage</code> (preserving legacy Workday Garden keys). Uploaded document file contents are stored separately in browser <code>IndexedDB</code> (<code>workpilot-documents-v1</code>).</p></div></details>
+        </section>`;
   }
 
   function renderSearchResults() {
@@ -636,25 +1068,27 @@
     const foundTasks = sortedTasks(tasks.filter(task => matches(task.title, task.description, task.category, task.priority)));
     const foundRoutines = dailyTasks.filter(task => matches(task.title));
     const foundEvents = events.filter(item => matches(item.title, item.description, item.category));
+    const foundDocuments = documentsData.documents.filter(item => !item.trashed && matches(item.name, item.originalName, item.type, Documents.folderPath(item.folderId, documentsData.folders) || item.folder, item.category, item.description, (item.tags || []).join(" ")));
     const taskRows = foundTasks.map(task => `<article class="search-result"><div><span class="result-type">${task.category} task - ${task.priority}</span><strong>${escapeHTML(task.title)}</strong><span>${escapeHTML(task.description || (task.dueAt ? formatDateTime(task.dueAt) : "No due date"))}</span></div><button class="small-button" type="button" data-action="edit-task" data-id="${escapeHTML(task.id)}">Edit task</button></article>`).join("");
     const routineRows = foundRoutines.map(task => `<article class="search-result"><div><span class="result-type">Routine${task.paused ? " - Paused" : ""}${task.archived ? " - Archived" : ""}</span><strong>${escapeHTML(task.title)}</strong><span>${task.completedDates.length} completed days recorded</span></div><button class="small-button" type="button" data-action="edit-daily" data-id="${escapeHTML(task.id)}">Edit routine</button></article>`).join("");
     const eventRows = foundEvents.map(item => `<article class="search-result"><div><span class="result-type">${item.category} event</span><strong>${escapeHTML(item.title)}</strong><span>${formatDateTime(item.startAt)}${item.endAt ? ` to ${formatDateTime(item.endAt)}` : ""}</span></div><button class="small-button" type="button" data-action="edit-event" data-id="${escapeHTML(item.id)}">Edit event</button></article>`).join("");
-    const total = foundTasks.length + foundRoutines.length + foundEvents.length;
-    return pageHeading("WORKSPACE SEARCH", `Results for "${escapeHTML(state.search.trim())}"`, `${total} matching ${total === 1 ? "item" : "items"}`) + (total ? `<div class="search-results">${taskRows}${routineRows}${eventRows}</div>` : `<div class="empty-state search-empty">No tasks, routines, or events match "${escapeHTML(state.search.trim())}".</div>`);
+    const documentRows = foundDocuments.map(item => `<article class="search-result"><div><span class="result-type">Document · ${escapeHTML(item.category)}</span><strong>${escapeHTML(item.name)}</strong><span>${escapeHTML(item.folder)} · ${formatBytes(item.size)}</span></div><button class="small-button" type="button" data-action="preview-document" data-id="${escapeHTML(item.id)}">Preview</button></article>`).join("");
+    const total = foundTasks.length + foundRoutines.length + foundEvents.length + foundDocuments.length;
+    return pageHeading("WORKSPACE SEARCH", `Results for "${escapeHTML(state.search.trim())}"`, `${total} matching ${total === 1 ? "item" : "items"}`) + (total ? `<div class="search-results">${taskRows}${routineRows}${eventRows}${documentRows}</div>` : `<div class="empty-state search-empty">No tasks, routines, events, or documents match "${escapeHTML(state.search.trim())}".</div>`);
   }
 
   function renderPage() {
     const page = document.querySelector("#page-content");
     if (!page) return;
-    const titles = { dashboard: "Workspace overview", tasks: "My Tasks", daily: "Daily Tasks", professional: "Professional", personal: "Personal", calendar: "Calendar", focus: "Focus Timer", analytics: "Analytics", settings: "Settings" };
+    const titles = { dashboard: "Home", tasks: "Tasks", daily: "Tasks · Daily Habits", professional: "Tasks · Work", personal: "Tasks · Personal", calendar: "Calendar", finance: "Money (My Finance)", documents: "Files (My Documents)", focus: "Tasks · Focus Timer", analytics: "Tasks · Progress", settings: "Settings" };
     const titleElement = document.querySelector("#topbar-title");
     if (titleElement) titleElement.textContent = state.search.trim() ? "Search results" : (titles[state.route] || "WorkPilot");
     document.querySelectorAll(".nav-link").forEach(link => {
-      const active = !state.search.trim() && link.getAttribute("href") === `#${state.route}`;
+      const linkRoute = (link.getAttribute("href") || "").slice(1);
+      const active = !state.search.trim() && isNavRouteActive(linkRoute, state.route);
       link.classList.toggle("active", active);
       if (active) link.setAttribute("aria-current", "page"); else link.removeAttribute("aria-current");
-
-  });
+    });
   const content = state.search.trim() ? renderSearchResults() : (() => {
     switch (state.route) {
       case "tasks": return renderTasksPage();
@@ -662,6 +1096,8 @@
       case "personal": return renderTasksPage("Personal");
       case "daily": return renderDailyPage();
       case "calendar": return renderCalendarPage();
+      case "finance": return renderFinancePage();
+      case "documents": return renderDocumentsPage();
       case "focus": return renderFocusPage();
       case "analytics": return renderAnalyticsPage();
       case "settings": return renderSettingsPage();
@@ -673,6 +1109,7 @@
 }
 
   function openModal(type, item = null, presetDate = "") {
+    if (activeModalClose) { try { activeModalClose(); } catch (_) { /* ignore */ } activeModalClose = null; }
     modalReturnFocus = document.activeElement;
     modalReturnDescriptor = modalReturnFocus?.dataset ? { action: modalReturnFocus.dataset.action, id: modalReturnFocus.dataset.id, date: modalReturnFocus.dataset.date } : { href: modalReturnFocus?.getAttribute?.("href") };
     let title = "New task";
@@ -690,7 +1127,7 @@
     } else if (type === "daily") {
       title = item ? "Edit daily routine" : "Add a daily routine";
       fields = `<form id="daily-modal-form" data-type="daily"><input type="hidden" name="id" value="${escapeHTML(item?.id || "")}"><label class="form-field">Routine name<input name="title" maxlength="120" required value="${escapeHTML(item?.title || "")}" placeholder="e.g. Read for 20 minutes"></label><fieldset class="routine-days"><legend>Repeat on</legend>${["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].map((day, index) => `<label><input type="checkbox" name="daysOfWeek" value="${index}" ${(item?.daysOfWeek || [0,1,2,3,4,5,6]).includes(index) ? "checked" : ""}>${day}</label>`).join("")}</fieldset><div class="modal-actions"><button type="button" class="button secondary" data-action="close-modal">Cancel</button><button type="submit" class="button">${item ? "Save changes" : "Add routine"}</button></div></form>`;
-    } else if (type === "event") {
+     } else if (type === "event") {
       title = item ? "Edit calendar event" : "Create calendar event";
       const selectedDate = presetDate ? dateFromKey(presetDate) : state.calendarDate;
       const defaultStart = item?.startAt ? toLocalInputValue(item.startAt) : Core.nextEventStart(selectedDate, new Date());
@@ -732,7 +1169,11 @@
     modalReturnFocus = null; modalReturnDescriptor = null;
   }
 
-  function closeModal() { modalRoot.innerHTML = ""; setTimeout(restoreModalFocus, 0); }
+  function closeModal() {
+    if (activeModalClose) { try { activeModalClose(); } catch (_) { /* ignore */ } activeModalClose = null; }
+    modalRoot.innerHTML = "";
+    setTimeout(restoreModalFocus, 0);
+  }
 
   function toggleTaskComplete(id) {
     const current = tasks.find(item => item.id === id); if (!current) return;
@@ -855,8 +1296,59 @@
     events = next; closeModal(); renderPage();
   }
 
-  function exportBackup() {
-    const backup = { app: "WorkPilot", version: 1, exportedAt: new Date().toISOString(), tasks, dailyTasks, events };
+  function blobToDataUrl(blob) { return new Promise((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(reader.result); reader.onerror = () => reject(reader.error); reader.readAsDataURL(blob); }); }
+  function dataUrlToBlob(value) {
+    if (typeof value !== "string") return null;
+    const parts = value.split(",");
+    if (parts.length < 2) return null;
+    const match = parts[0].match(/data:([^;]+);base64/);
+    if (!match) return null;
+    try {
+      const binary = atob(parts.slice(1).join(","));
+      const bytes = new Uint8Array(binary.length);
+      for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
+      return new Blob([bytes], { type: match[1] });
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function exportBackup() {
+    showToast("Preparing full backup including documents…");
+    const documentBackup = [];
+    let missingBlobs = 0;
+    for (const item of documentsData.documents) {
+      try {
+        const blob = await Documents.getFile(item.id);
+        if (blob) documentBackup.push({ ...item, dataUrl: await blobToDataUrl(blob) });
+        else { missingBlobs++; documentBackup.push({ ...item, dataUrl: null }); }
+      } catch (_) {
+        missingBlobs++;
+        documentBackup.push({ ...item, dataUrl: null });
+      }
+    }
+    const backup = {
+      app: "WorkPilot",
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      tasks,
+      dailyTasks,
+      events,
+      finance: {
+        transactions: financeData.transactions,
+        income: financeData.income,
+        budgets: financeData.budgets,
+        savings: financeData.savings,
+        savingsContributions: financeData.savingsContributions,
+        recurring: financeData.recurring,
+        categories: financeData.categories
+      },
+      documents: {
+        folders: documentsData.folders,
+        files: documentBackup,
+        settings: documentsData.settings
+      }
+    };
     const blob = new Blob([JSON.stringify(backup, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
@@ -865,9 +1357,8 @@
     document.body.append(link);
     link.click();
     link.remove();
-    URL.revokeObjectURL(url);
-    showToast("WorkPilot backup downloaded.");
-
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    showToast(missingBlobs ? `Backup downloaded (${missingBlobs} document file${missingBlobs === 1 ? "" : "s"} missing locally).` : "Full WorkPilot backup downloaded.");
   }
 
   async function importBackup(file) {
@@ -878,17 +1369,132 @@
       try { parsed = JSON.parse(raw); } catch (_) { throw new Error("This file is not valid JSON."); }
       const problem = Core.validateBackup(parsed);
       if (problem) throw new Error(problem);
-      if (!confirm("Import this backup and replace the current tasks, routines, and events? Download a backup first if you want to keep the current data.")) return;
-      const nextTasks = parsed.tasks.map(normalizeTask);
-      const nextDaily = parsed.dailyTasks.map(normalizeDailyTask);
-      const nextEvents = parsed.events.map(normalizeEvent);
-      const result = Core.writeTransaction(localStorage, [[STORAGE.tasks, nextTasks], [STORAGE.daily, nextDaily], [STORAGE.events, nextEvents]]);
-      if (!result.ok) throw new Error("The backup could not be saved. Existing data was restored; check available browser storage.");
-      tasks = nextTasks; dailyTasks = nextDaily; events = nextEvents; state.search = "";
-      renderShell(); showToast("Backup imported successfully.");
 
-  } catch (error) { console.error(error); showToast(error.message || "Unable to import this backup."); }
-}
+      const hasFinance = Boolean(parsed.finance);
+      const hasDocuments = Boolean(parsed.documents);
+      const rawDocs = Array.isArray(parsed.documents?.files) ? parsed.documents.files : [];
+      const blobCount = rawDocs.filter(item => typeof item.dataUrl === "string" && item.dataUrl.startsWith("data:")).length;
+
+      const summary = [
+        ["Tasks", parsed.tasks.length],
+        ["Routines", parsed.dailyTasks.length],
+        ["Events", parsed.events.length],
+        ["Expenses", hasFinance ? (parsed.finance.transactions?.length || 0) : "Not in backup"],
+        ["Income", hasFinance ? (parsed.finance.income?.length || 0) : "Not in backup"],
+        ["Budgets", hasFinance ? (parsed.finance.budgets?.length || 0) : "Not in backup"],
+        ["Savings goals", hasFinance ? (parsed.finance.savings?.length || 0) : "Not in backup"],
+        ["Recurring bills", hasFinance ? (parsed.finance.recurring?.length || 0) : "Not in backup"],
+        ["Folders", hasDocuments ? (parsed.documents.folders?.length || 0) : "Not in backup"],
+        ["Documents", hasDocuments ? `${rawDocs.length} (${blobCount} with files)` : "Not in backup"]
+      ].map(([label, val]) => `<div><span>${label}</span><strong>${val}</strong></div>`).join("");
+
+      const modalHTML = `
+        <p class="muted-copy" style="margin-top:0">Review the backup contents before importing. Older backups without Finance or Documents will keep your existing Finance and Documents untouched.</p>
+        <div class="backup-summary-grid">${summary}</div>
+        <form data-type="backup-import">
+          <fieldset class="routine-days">
+            <legend>Import mode</legend>
+            <label><input type="radio" name="mode" value="merge" checked> Merge safely (keep existing data, add missing IDs)</label>
+            <label><input type="radio" name="mode" value="replace"> Replace data (overwrite sections present in this backup)</label>
+          </fieldset>
+          <div class="modal-actions">
+            <button type="button" class="button secondary" data-action="close-modal">Cancel</button>
+            <button type="submit" class="button">Import backup</button>
+          </div>
+        </form>`;
+
+      showModal("Import WorkPilot backup", modalHTML, async form => {
+        const mode = new FormData(form).get("mode") === "replace" ? "replace" : "merge";
+        await applyBackupImport(parsed, mode);
+      });
+    } catch (error) {
+      console.error(error);
+      showToast(error.message || "Unable to read this backup.");
+    }
+  }
+
+  async function applyBackupImport(parsed, mode) {
+    try {
+      const hasFinance = Boolean(parsed.finance);
+      const hasDocuments = Boolean(parsed.documents);
+      const inTasks = parsed.tasks.map(normalizeTask);
+      const inDaily = parsed.dailyTasks.map(normalizeDailyTask);
+      const inEvents = parsed.events.map(normalizeEvent);
+
+      const nextTasks = mode === "merge" ? Core.mergeById(tasks, inTasks).items : inTasks;
+      const nextDaily = mode === "merge" ? Core.mergeById(dailyTasks, inDaily).items : inDaily;
+      const nextEvents = mode === "merge" ? Core.mergeById(events, inEvents).items : inEvents;
+
+      const fin = parsed.finance || {};
+      const nextFin = {
+        transactions: hasFinance ? (mode === "merge" ? Core.mergeById(financeData.transactions, (fin.transactions || []).map(normalizeFinanceTransaction)).items : (fin.transactions || []).map(normalizeFinanceTransaction)) : financeData.transactions,
+        income: hasFinance ? (mode === "merge" ? Core.mergeById(financeData.income, (fin.income || []).map(normalizeFinanceIncome)).items : (fin.income || []).map(normalizeFinanceIncome)) : financeData.income,
+        budgets: hasFinance ? (mode === "merge" ? Core.mergeById(financeData.budgets, (fin.budgets || []).map(normalizeFinanceBudget)).items : (fin.budgets || []).map(normalizeFinanceBudget)) : financeData.budgets,
+        savings: hasFinance ? (mode === "merge" ? Core.mergeById(financeData.savings, (fin.savings || []).map(normalizeFinanceSaving)).items : (fin.savings || []).map(normalizeFinanceSaving)) : financeData.savings,
+        savingsContributions: hasFinance ? (mode === "merge" ? Core.mergeById(financeData.savingsContributions, (fin.savingsContributions || []).map(normalizeSavingsContribution)).items : (fin.savingsContributions || []).map(normalizeSavingsContribution)) : financeData.savingsContributions,
+        recurring: hasFinance ? (mode === "merge" ? Core.mergeById(financeData.recurring, (fin.recurring || []).map(normalizeFinanceRecurring)).items : (fin.recurring || []).map(normalizeFinanceRecurring)) : financeData.recurring,
+        categories: hasFinance
+          ? (mode === "merge"
+              ? [...new Set([...financeData.categories, ...(fin.categories || []).map(c => String(c || "").trim()).filter(Boolean)])]
+              : [...new Set((fin.categories || []).map(c => String(c || "").trim()).filter(Boolean))])
+          : financeData.categories
+      };
+
+      const rawDocFiles = hasDocuments && Array.isArray(parsed.documents?.files) ? parsed.documents.files : [];
+      const inDocs = rawDocFiles.map(item => normalizeDocument(item));
+      const inFolders = hasDocuments && Array.isArray(parsed.documents?.folders) ? parsed.documents.folders : [];
+      const nextDocs = hasDocuments ? (mode === "merge" ? Core.mergeById(documentsData.documents, inDocs).items : inDocs) : documentsData.documents;
+      let nextFolders = hasDocuments ? (mode === "merge" ? Core.mergeById(documentsData.folders, inFolders).items : inFolders) : documentsData.folders;
+      const seeded = Documents.seedDefaultFolders(nextFolders, nextDocs);
+      nextFolders = seeded.folders;
+      const nextDocSettings = hasDocuments && parsed.documents?.settings?.maxUploadBytes
+        ? { maxUploadBytes: Math.min(50 * 1024 * 1024, Math.max(1024 * 1024, Math.floor(Number(parsed.documents.settings.maxUploadBytes)))) }
+        : documentsData.settings;
+
+      // Write metadata transaction first so rollback is clean if localStorage quota is hit!
+      const result = Core.writeTransaction(localStorage, [
+        [STORAGE.tasks, nextTasks],
+        [STORAGE.daily, nextDaily],
+        [STORAGE.events, nextEvents],
+        [STORAGE.financeTransactions, nextFin.transactions],
+        [STORAGE.financeIncome, nextFin.income],
+        [STORAGE.financeBudgets, nextFin.budgets],
+        [STORAGE.financeSavings, nextFin.savings],
+        [STORAGE.financeSavingsContributions, nextFin.savingsContributions],
+        [STORAGE.financeRecurring, nextFin.recurring],
+        [STORAGE.financeCategories, nextFin.categories],
+        [STORAGE.documents, nextDocs],
+        [STORAGE.documentFolders, nextFolders],
+        [STORAGE.documentSettings, nextDocSettings]
+      ]);
+      if (!result.ok) throw new Error("The backup could not be saved. Existing data was restored; check available browser storage.");
+
+      // Now store document binary blobs in IndexedDB (skipping existing IDs during merge).
+      const existingDocIds = new Set(documentsData.documents.map(d => d.id));
+      let restoredFiles = 0;
+      for (const item of rawDocFiles) {
+        if (mode === "merge" && existingDocIds.has(item.id)) continue;
+        const blob = dataUrlToBlob(item.dataUrl);
+        if (blob) {
+          await Documents.putFile(item.id, blob);
+          restoredFiles++;
+        }
+      }
+
+      tasks = nextTasks;
+      dailyTasks = nextDaily;
+      events = nextEvents;
+      Object.assign(financeData, nextFin);
+      documentsData = { documents: nextDocs, folders: nextFolders, settings: nextDocSettings };
+      state.search = "";
+      closeModal();
+      renderShell();
+      showToast(`Backup ${mode === "merge" ? "merged" : "restored"} successfully${restoredFiles ? ` (${restoredFiles} file${restoredFiles === 1 ? "" : "s"} saved)` : ""}.`);
+    } catch (error) {
+      console.error(error);
+      showToast(error.message || "Unable to import this backup.");
+    }
+  }
 
   function setFocusMode(mode) {
     if (!["focus", "short", "long"].includes(mode)) return;
@@ -962,6 +1568,14 @@
   });
 
   document.addEventListener("click", event => {
+    // Close any open row dropdown menu when clicking outside it.
+    document.querySelectorAll("details.row-menu[open]").forEach(menu => {
+      if (!menu.contains(event.target)) menu.open = false;
+    });
+    const tourStepBtn = event.target.closest("[data-tour-step]");
+    if (tourStepBtn) { openOnboardingModal(Number(tourStepBtn.dataset.tourStep)); return; }
+    const homeDocTabBtn = event.target.closest("[data-home-doc-tab]");
+    if (homeDocTabBtn) { state.homeDocTab = homeDocTabBtn.dataset.homeDocTab; renderPage(); return; }
     const modeButton = event.target.closest("[data-calendar-mode]");
     if (modeButton) { state.calendarMode = modeButton.dataset.calendarMode; renderPage(); return; }
     const calendarFilter = event.target.closest("[data-calendar-filter]");
@@ -973,12 +1587,20 @@
     const focusMode = event.target.closest("[data-focus-mode]");
     if (focusMode) { setFocusMode(focusMode.dataset.focusMode); return; }
 
+    if (Finance.handleClick(moduleCtx, event.target)) return;
+    if (Documents.handleClick(moduleCtx, event.target)) return;
+
     const actionButton = event.target.closest("[data-action]");
     if (!actionButton) return;
     const action = actionButton.dataset.action;
     const id = actionButton.dataset.id;
 
     switch (action) {
+      case "open-tour": openOnboardingModal(0); break;
+      case "finish-tour": writeJSON(STORAGE.onboardingSeen, true); closeModal(); break;
+      case "quick-add-expense": state.financeUI.tab = "expenses"; location.hash = "#finance"; setTimeout(() => { Finance.openExpenseModal?.(moduleCtx); }, 30); break;
+      case "quick-open-files": location.hash = "#documents"; break;
+      case "open-recurring": state.financeUI.tab = "recurring"; location.hash = "#finance"; break;
       case "new-task": openModal("task"); break;
       case "edit-task": { const task = tasks.find(item => item.id === id); if (task) openModal("task", task); break; }
       case "complete-task": toggleTaskComplete(id); break;
@@ -1012,6 +1634,8 @@
   });
 
   document.addEventListener("input", event => {
+    if (Finance.handleInput(moduleCtx, event.target)) return;
+    if (Documents.handleInput(moduleCtx, event.target)) return;
     if (event.target.id !== "global-search") return;
     state.search = event.target.value;
     const wrap = event.target.parentElement;
@@ -1024,12 +1648,30 @@
   });
 
   document.addEventListener("change", event => {
-    if (event.target.id === "import-file") importBackup(event.target.files?.[0]);
+    if (event.target.id === "import-file") { importBackup(event.target.files?.[0]); event.target.value = ""; return; }
+    if (event.target.id === "document-upload") { Documents.handleFiles(moduleCtx, event.target.files); event.target.value = ""; return; }
+    if (Finance.handleChange(moduleCtx, event.target)) return;
+    if (Documents.handleChange(moduleCtx, event.target)) return;
   });
+
+  document.addEventListener("submit", event => {
+    if (event.target.id === "settings-upload-limit-form") {
+      event.preventDefault();
+      const mb = Number(new FormData(event.target).get("maxUploadMB"));
+      if (!Number.isInteger(mb) || mb < 1 || mb > 50) { showToast("Choose a limit between 1 and 50 MB."); return; }
+      documentsData.settings.maxUploadBytes = mb * 1024 * 1024;
+      if (saveDocuments()) { showToast(`File upload limit updated to ${mb} MB.`); renderPage(); }
+      return;
+    }
+    if (Finance.handleSubmit(moduleCtx, event.target)) event.preventDefault();
+  });
+
+  document.addEventListener("dragover", event => { if (event.target.closest("#document-dropzone")) event.preventDefault(); });
+  document.addEventListener("drop", event => { const dropzone = event.target.closest("#document-dropzone"); if (!dropzone) return; event.preventDefault(); Documents.handleFiles(moduleCtx, event.dataTransfer?.files); });
 
   window.addEventListener("hashchange", () => {
     const next = location.hash.slice(1) || "dashboard";
-    state.route = navItems.some(item => item[0] === next) ? next : "dashboard";
+    state.route = ALL_ROUTES.includes(next) ? next : "dashboard";
     state.filter = "all";
     state.search = "";
     const search = document.querySelector("#global-search");
@@ -1043,6 +1685,9 @@
   renderShell();
   if (storageReadWarnings.length) showToast("Some saved data could not be read. Check browser storage permissions.");
   if (state.focusCompletedPending) { state.focusCompletedPending = false; persistFocus(); notifyFocusComplete(); }
+  if (!readJSON(STORAGE.onboardingSeen, false)) {
+    setTimeout(() => openOnboardingModal(0), 180);
+  }
   window.setInterval(updateLiveTimers, 1000);
   function pauseTaskTimersForLeave() {
     if (!tasks.some(task => task.runningSince !== null)) return;

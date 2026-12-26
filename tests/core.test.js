@@ -108,3 +108,118 @@ test("storage transaction restores all previous values after a failed write", ()
   assert.equal(data.get("a"), "old-a");
   assert.equal(data.get("b"), "old-b");
 });
+
+test("finance totals and category totals use only the requested month", () => {
+  const transactions = [
+    { amount: 250, category: "Food", date: "2026-12-05" },
+    { amount: 100, category: "Travel", date: "2026-12-20" },
+    { amount: 900, category: "Rent", date: "2026-11-30" }
+  ];
+  const income = [{ amount: 2000, date: "2026-12-01" }, { amount: 500, date: "2026-11-01" }];
+  assert.deepEqual(core.financeTotals(transactions, income, "2026-12"), { income: 2000, expenses: 350, remaining: 1650, count: 3 });
+  assert.deepEqual(core.categoryTotals(transactions, "2026-12"), { Food: 250, Travel: 100 });
+});
+
+test("decimal money helpers avoid floating-point drift", () => {
+  assert.equal(core.sumMoney([0.1, 0.2]), 0.3);
+  assert.equal(core.roundMoney(19.995), 20);
+  assert.equal(core.financeMonthKey("2026-12-01"), "2026-12");
+  assert.equal(core.shiftMonthKey("2026-12", 1), "2027-01");
+  assert.equal(core.shiftMonthKey("2026-01", -1), "2025-12");
+  assert.equal(core.weekStartKey("2026-12-27"), "2026-12-21");
+});
+
+test("budgetStatus detects normal, warning, and exceeded states", () => {
+  assert.deepEqual(core.budgetStatus(500, 1000), { spent: 500, limit: 1000, remaining: 500, rawRemaining: 500, percent: 50, exceeded: false, warning: false });
+  assert.equal(core.budgetStatus(850, 1000).warning, true);
+  assert.equal(core.budgetStatus(850, 1000).exceeded, false);
+  const over = core.budgetStatus(1250.5, 1000);
+  assert.equal(over.exceeded, true);
+  assert.equal(over.warning, false);
+  assert.equal(over.remaining, 0);
+  assert.equal(over.rawRemaining, -250.5);
+});
+
+test("recurring next due dates advance accurately and clamp month ends", () => {
+  assert.equal(core.nextRecurringDate("2025-01-31", "Monthly"), "2025-02-28");
+  assert.equal(core.nextRecurringDate("2024-01-31", "Monthly"), "2024-02-29");
+  assert.equal(core.nextRecurringDate("2026-12-20", "Weekly"), "2026-12-27");
+  assert.equal(core.nextRecurringDate("2026-12-01", "Bi-weekly"), "2026-12-15");
+  assert.equal(core.nextRecurringDate("2026-11-30", "Quarterly"), "2027-02-28");
+  assert.equal(core.nextRecurringDate("2024-02-29", "Yearly"), "2025-02-28");
+  assert.equal(core.nextRecurringDate("2026-12-20", "One-time"), null);
+});
+
+test("savings goal summary separates contributions and prevents double counting", () => {
+  const goal = { id: "g1", title: "Laptop", target: 1000, contributed: 999 };
+  const contribs = [
+    { id: "c1", goalId: "g1", amount: 250.25, date: "2026-12-01" },
+    { id: "c2", goalId: "g1", amount: 149.75, date: "2026-12-15" },
+    { id: "c3", goalId: "g2", amount: 500, date: "2026-12-10" }
+  ];
+  assert.deepEqual(core.savingsGoalSummary(goal, contribs), { saved: 400, target: 1000, remaining: 600, percent: 40, completed: false });
+  assert.equal(core.savingsGoalSummary(goal, []).saved, 999);
+});
+
+test("category protection and CSV formula-injection escaping work properly", () => {
+  assert.equal(core.isCategoryInUse("food", [{ category: "Food" }], [], []), true);
+  assert.equal(core.isCategoryInUse("Pets", [{ category: "Food" }], [], []), false);
+  assert.equal(core.csvEscape('=SUM(A1:A2)'), '"\'=SUM(A1:A2)"');
+  assert.equal(core.csvEscape('Lunch, "Cafe"'), '"Lunch, ""Cafe"""');
+  assert.equal(core.csvEscape(123.45), "123.45");
+});
+
+test("document sanitization, duplicate naming, and signature validation work safely", () => {
+  assert.equal(core.sanitizeFilename("../../secret/report?.pdf"), "report_.pdf");
+  assert.equal(core.uniqueFilename("report.pdf", ["Report.pdf", "report (1).pdf"]), "report (2).pdf");
+  assert.equal(core.isDangerousExtension("svg"), true);
+  assert.equal(core.isDangerousExtension("exe"), true);
+  assert.equal(core.isDangerousExtension("pdf"), false);
+  assert.equal(core.validateDocumentSignature("pdf", new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d])).valid, true);
+  assert.equal(core.validateDocumentSignature("pdf", new Uint8Array([0x4d, 0x5a, 0x90, 0x00])).valid, false);
+  assert.equal(core.validateDocumentSignature("png", new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])).valid, true);
+  assert.equal(core.validateDocumentSignature("txt", new Uint8Array([0x48, 0x65, 0x00, 0x6c])).valid, false);
+  assert.equal(core.validateDocumentSignature("html", new Uint8Array([0x3c, 0x68])).valid, false);
+});
+
+test("folder cycle detection, non-empty protection, and mergeById preserve existing data", () => {
+  const folders = [
+    { id: "a", parentId: null },
+    { id: "b", parentId: "a" },
+    { id: "c", parentId: "b" }
+  ];
+  assert.equal(core.wouldCreateFolderCycle("a", "c", folders), true);
+  assert.equal(core.wouldCreateFolderCycle("c", "a", folders), false);
+  assert.equal(core.folderHasContents("a", [], folders), true);
+  assert.equal(core.folderHasContents("c", [{ folderId: "c" }], folders), true);
+  assert.equal(core.folderHasContents("c", [], folders), false);
+  const merged = core.mergeById([{ id: "1", v: "old" }], [{ id: "1", v: "new" }, { id: "2", v: "added" }]);
+  assert.deepEqual(merged, { items: [{ id: "1", v: "old" }, { id: "2", v: "added" }], added: 1, skipped: 1 });
+});
+
+test("validateBackup supports legacy backups and validates finance/documents sections", () => {
+  const full = {
+    app: "WorkPilot",
+    version: 1,
+    tasks: [],
+    dailyTasks: [],
+    events: [],
+    finance: {
+      transactions: [{ id: "tx1", amount: 120.5, category: "Food", date: "2026-12-10" }],
+      income: [{ id: "in1", amount: 5000, source: "Salary", date: "2026-12-01" }],
+      budgets: [{ id: "b1", month: "2026-12", category: "Total budget", amount: 3000 }],
+      savings: [{ id: "s1", title: "Emergency", target: 10000 }],
+      savingsContributions: [{ id: "sc1", goalId: "s1", amount: 500, date: "2026-12-05" }],
+      recurring: [{ id: "r1", title: "Rent", amount: 1500, dueDate: "2027-01-01" }],
+      categories: ["Pets"]
+    },
+    documents: {
+      folders: [{ id: "f1", name: "Projects", category: "WORK", parentId: null }],
+      files: [{ id: "d1", name: "spec.pdf", size: 2048, category: "WORK" }],
+      settings: { maxUploadBytes: 10 * 1024 * 1024 }
+    }
+  };
+  assert.equal(core.validateBackup(full), null);
+  assert.match(core.validateBackup({ ...full, finance: { ...full.finance, transactions: [{ id: "tx1", amount: -10, category: "Food", date: "2026-12-10" }] } }), /finance\.transactions/);
+  assert.match(core.validateBackup({ ...full, documents: { ...full.documents, files: [{ id: "d1", name: "a.pdf", size: 10, category: "INVALID" }] } }), /documents\.files/);
+});
