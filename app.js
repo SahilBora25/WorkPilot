@@ -294,6 +294,7 @@
       mimeType: String(item?.mimeType || "application/octet-stream"),
       size: Math.max(0, Number(item?.size) || 0),
       category: ["WORK", "PERSONAL", "OTHER"].includes(item?.category) ? item.category : "OTHER",
+      legacyCategory: item?.legacyCategory === "OTHER" ? "OTHER" : null,
       folderId: item?.folderId ? String(item.folderId) : "",
       folder: String(item?.folder || "Miscellaneous"),
       favourite: Boolean(item?.favourite),

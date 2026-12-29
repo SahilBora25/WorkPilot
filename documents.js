@@ -9,11 +9,11 @@
     OTHER: ["References", "Downloaded Files", "Miscellaneous"]
   };
 
-  const CATEGORIES = ["WORK", "PERSONAL", "OTHER"];
+  const CATEGORIES = ["WORK", "PERSONAL"];
   const CATEGORY_LABELS = { WORK: "Work", PERSONAL: "Personal", OTHER: "Other" };
   const PREVIEW_IMAGE_EXTS = ["jpg", "jpeg", "png"];
   const PREVIEW_TEXT_EXTS = ["txt", "csv"];
-  const ACCEPTED_ATTR = ".pdf,.doc,.docx,.txt,.xls,.xlsx,.csv,.jpg,.jpeg,.png";
+  const ACCEPTED_ATTR = ".pdf,.doc,.docx";
   const DB_NAME = "workpilot-documents-v1";
   const DB_STORE = "files";
 
@@ -101,47 +101,15 @@
 
   function seedDefaultFolders(existingFolders = [], existingDocs = []) {
     let changed = false;
-    const folders = existingFolders.map(folder => ({
-      id: String(folder?.id || ""),
-      name: String(folder?.name || "Untitled folder").trim(),
-      category: CATEGORIES.includes(folder?.category) ? folder.category : "OTHER",
-      parentId: folder?.parentId ? String(folder.parentId) : null,
-      isDefault: Boolean(folder?.isDefault),
-      createdAt: String(folder?.createdAt || new Date().toISOString())
-    })).filter(f => f.id);
-
-    CATEGORIES.forEach(category => {
-      DEFAULT_FOLDER_TREE[category].forEach(name => {
-        const exists = folders.some(f => f.category === category && !f.parentId && f.name.toLowerCase() === name.toLowerCase());
-        if (!exists) {
-          folders.push({
-            id: makeDefaultId(category, name),
-            name,
-            category,
-            parentId: null,
-            isDefault: true,
-            createdAt: new Date().toISOString()
-          });
-          changed = true;
-        }
-      });
-    });
-
-    // Migrate legacy documents missing folderId by matching name + category, or placing in Miscellaneous.
-    const miscFolder = folders.find(f => f.category === "OTHER" && f.name === "Miscellaneous") || folders[0];
+    const folders = Array.isArray(existingFolders) ? existingFolders : [];
     existingDocs.forEach(doc => {
-      const cat = CATEGORIES.includes(doc.category) ? doc.category : "OTHER";
-      if (!doc.folderId || !folders.some(f => f.id === doc.folderId)) {
-        const matched = folders.find(f => f.category === cat && f.name.toLowerCase() === String(doc.folder || "").toLowerCase())
-          || folders.find(f => f.name.toLowerCase() === String(doc.folder || "").toLowerCase())
-          || folders.find(f => f.category === cat && !f.parentId)
-          || miscFolder;
-        if (matched) {
-          doc.folderId = matched.id;
-          doc.folder = matched.name;
-          doc.category = matched.category;
-          changed = true;
-        }
+      if (doc.category === "OTHER") {
+        if (!doc.legacyCategory) doc.legacyCategory = "OTHER";
+        doc.category = "PERSONAL";
+        changed = true;
+      } else if (!CATEGORIES.includes(doc.category)) {
+        doc.category = "PERSONAL";
+        changed = true;
       }
       if (!doc.storageRef) {
         doc.storageRef = `idb:${DB_NAME}/${DB_STORE}/${doc.id}`;
@@ -156,7 +124,6 @@
         changed = true;
       }
     });
-
     return { folders, changed };
   }
 
@@ -938,6 +905,366 @@
     return false;
   }
 
+  function displayName(item) {
+    return String(item.name || item.originalName || "Untitled document");
+  }
+
+  function fileExtension(fileName) {
+    const name = String(fileName || "");
+    const dot = name.lastIndexOf(".");
+    return dot > 0 ? name.slice(dot + 1).toLowerCase() : "";
+  }
+
+  function downloadName(item) {
+    const name = Core.sanitizeFilename(displayName(item), "document");
+    const extension = String(item.type || "").toLowerCase();
+    const base = name.replace(/\.(pdf|doc|docx)$/i, "");
+    return extension ? `${base}.${extension}` : name;
+  }
+
+  async function validateUpload(ctx, file) {
+    const extension = fileExtension(file.name);
+    if (!["pdf", "doc", "docx"].includes(extension) || Core.isDangerousExtension(extension)) {
+      throw new Error("Choose a PDF, DOC, or DOCX file.");
+    }
+    if (file.size <= 0) throw new Error("This document is empty.");
+    const maxBytes = ctx.getDocumentsData().settings.maxUploadBytes || 10 * 1024 * 1024;
+    if (file.size > maxBytes) throw new Error(`This file exceeds the ${formatBytes(maxBytes)} upload limit.`);
+    const header = new Uint8Array(await file.slice(0, 128).arrayBuffer());
+    const signature = Core.validateDocumentSignature(extension, header);
+    if (!signature.valid) throw new Error(signature.reason);
+    return extension;
+  }
+
+  function openSimpleDocumentModal(ctx, type, item = null, file = null) {
+    const data = ctx.getDocumentsData();
+    const ui = ctx.getDocumentsUI();
+    const editMode = type === "rename" || type === "category";
+    const preferredCategory = CATEGORIES.includes(ui.view) ? ui.view : "WORK";
+    const existingName = item ? displayName(item) : file.name.replace(/\.[^.]+$/, "");
+    const title = type === "upload" ? "Upload document" : type === "category" ? "Change category" : type === "rename" ? "Rename document" : "Edit document details";
+    const nameField = type === "category"
+      ? `<input type="hidden" name="name" value="${escape(ctx, existingName)}">`
+      : `<label class="form-field full">Document name<input name="name" maxlength="180" required value="${escape(ctx, existingName)}"></label>`;
+    const categoryField = type === "rename"
+      ? `<input type="hidden" name="category" value="${escape(ctx, item.category)}">`
+      : `<label class="form-field full">Category<select name="category" required>${CATEGORIES.map(category => `<option value="${category}" ${(item?.category || preferredCategory) === category ? "selected" : ""}>${CATEGORY_LABELS[category]}</option>`).join("")}</select></label>`;
+    const note = editMode
+      ? '<p class="muted-copy">These details change inside WorkPilot. To edit file contents, download and replace the document.</p>'
+      : "";
+    const body = `<form data-type="simple-document-${type}">
+      <div class="form-grid">${nameField}${categoryField}</div>
+      ${note}
+      <div class="modal-actions">
+        <button type="button" class="button secondary" data-action="close-modal">Cancel</button>
+        <button type="submit" class="button">${type === "upload" ? "Save document" : "Save changes"}</button>
+      </div>
+    </form>`;
+    ctx.showModal(title, body, form => saveSimpleDocumentForm(ctx, form, type, item, file));
+  }
+
+  async function saveSimpleDocumentForm(ctx, form, type, item, file) {
+    const values = new FormData(form);
+    const data = ctx.getDocumentsData();
+    const name = Core.sanitizeFilename(String(values.get("name") || "").trim(), "");
+    const category = String(values.get("category") || "");
+    if (!name || !CATEGORIES.includes(category)) {
+      ctx.showToast("Enter a document name and choose Work or Personal.");
+      return;
+    }
+
+    if (type === "upload") {
+      try {
+        const extension = await validateUpload(ctx, file);
+        const id = ctx.createId();
+        const now = new Date().toISOString();
+        const blob = new Blob([file], { type: file.type || "application/octet-stream" });
+        await putFile(id, blob);
+        const document = {
+          id,
+          name,
+          originalName: Core.sanitizeFilename(file.name, name),
+          type: extension,
+          mimeType: file.type || "application/octet-stream",
+          size: file.size,
+          category,
+          folderId: "",
+          folder: CATEGORY_LABELS[category],
+          uploadedAt: now,
+          modifiedAt: now,
+          lastAccessedAt: null,
+          favourite: false,
+          description: "",
+          tags: [],
+          storageRef: `idb:${DB_NAME}/${DB_STORE}/${id}`,
+          trashed: false,
+          deletedAt: null
+        };
+        data.documents.push(document);
+        if (!ctx.saveDocuments()) {
+          data.documents.pop();
+          await removeFile(id);
+          ctx.showToast("Unable to save document details. The file was not kept.");
+          return;
+        }
+        ctx.closeModal();
+        ctx.showToast("Document saved on this device.");
+        ctx.renderPage();
+      } catch (error) {
+        console.error(error);
+        ctx.showToast(error.message || "Unable to save this document.");
+      }
+      return;
+    }
+
+    if (!item || !data.documents.includes(item)) return;
+    const previous = { name: item.name, category: item.category, modifiedAt: item.modifiedAt };
+    item.name = name;
+    item.category = category;
+    item.modifiedAt = new Date().toISOString();
+    if (!ctx.saveDocuments()) {
+      Object.assign(item, previous);
+      ctx.showToast("Unable to update document details.");
+      return;
+    }
+    ctx.closeModal();
+    ctx.showToast("Document details updated.");
+    ctx.renderPage();
+  }
+
+  function renderSimplePage(ctx) {
+    const data = ctx.getDocumentsData();
+    const ui = ctx.getDocumentsUI();
+    const active = data.documents.filter(item => !item.trashed);
+    const view = CATEGORIES.includes(ui.view) ? ui.view : "all";
+    const query = String(ui.search || "").trim();
+    const list = active
+      .filter(item => view === "all" || item.category === view)
+      .filter(item => !query || Core.matchesSearch(query, displayName(item)))
+      .slice()
+      .sort((a, b) => new Date(b.uploadedAt || 0) - new Date(a.uploadedAt || 0));
+    const countFor = category => active.filter(item => item.category === category).length;
+    const rows = list.map(item => {
+      const id = escape(ctx, item.id);
+      const name = escape(ctx, displayName(item));
+      const type = escape(ctx, String(item.type || "file").toUpperCase());
+      const category = CATEGORIES.includes(item.category) ? item.category : "PERSONAL";
+      return `<article class="document-list-row">
+        <span class="document-file-icon" aria-hidden="true">▤</span>
+        <button type="button" class="document-name-button" data-action="preview-document" data-id="${id}">${name}</button>
+        <span class="document-category">${CATEGORY_LABELS[category]}</span>
+        <span class="document-type">${type}</span>
+        <span class="document-size">${formatBytes(item.size)}</span>
+        <span class="document-date">${formatDate(item.uploadedAt)}</span>
+        <details class="row-menu">
+          <summary class="document-menu-trigger" aria-label="Actions for ${name}" title="Document actions">⋮</summary>
+          <div class="row-menu-popover">
+            <button type="button" class="row-menu-item" data-action="preview-document" data-id="${id}">Open / Preview</button>
+            <button type="button" class="row-menu-item" data-action="rename-document" data-id="${id}">Rename</button>
+            <button type="button" class="row-menu-item" data-action="change-document-category" data-id="${id}">Change category</button>
+            <button type="button" class="row-menu-item" data-action="download-document" data-id="${id}">Download</button>
+            <button type="button" class="row-menu-item" data-action="replace-document" data-id="${id}">Replace file</button>
+            <button type="button" class="row-menu-item danger" data-action="delete-document" data-id="${id}">Delete</button>
+          </div>
+        </details>
+        <input class="document-replace-input" type="file" accept="${ACCEPTED_ATTR}" data-doc-replace="${id}" hidden>
+      </article>`;
+    }).join("");
+    const emptyMessage = query
+      ? "No documents match that name."
+      : view === "all" ? "No documents yet. Select Upload Document to add your first file." : `No ${CATEGORY_LABELS[view]} Documents yet.`;
+
+    return ctx.pageHeading(
+      "FILES",
+      "Files",
+      "Keep your work and personal documents together on this device.",
+      `<label class="button document-upload-button" for="document-upload">↑ Upload Document</label>
+       <input id="document-upload" type="file" accept="${ACCEPTED_ATTR}" hidden>`
+    ) + `
+      <section class="panel document-library">
+        <nav class="document-category-tabs" aria-label="Document categories">
+          <button type="button" class="document-category-tab ${view === "all" ? "active" : ""}" data-doc-view="all">All Documents <span>${active.length}</span></button>
+          <button type="button" class="document-category-tab ${view === "WORK" ? "active" : ""}" data-doc-view="WORK">Work Documents <span>${countFor("WORK")}</span></button>
+          <button type="button" class="document-category-tab ${view === "PERSONAL" ? "active" : ""}" data-doc-view="PERSONAL">Personal Documents <span>${countFor("PERSONAL")}</span></button>
+        </nav>
+        <label class="form-field document-search">Search by document name<input type="search" data-doc-ui="search" value="${escape(ctx, ui.search || "")}" placeholder="Search documents"></label>
+        <div class="document-list-header" aria-hidden="true"><span></span><span>Document name</span><span>Category</span><span>Type</span><span>Size</span><span>Upload date</span><span></span></div>
+        ${rows || `<div class="empty-state">${emptyMessage}</div>`}
+      </section>
+      <p class="document-privacy-note">Documents are stored privately on this device. Download a file to edit its contents in another app, then replace it here.</p>`;
+  }
+
+  async function beginSimpleUpload(ctx, fileList) {
+    const files = [...(fileList || [])];
+    if (!files.length) return;
+    if (files.length > 1) {
+      ctx.showToast("Please upload one document at a time.");
+      return;
+    }
+    const file = files[0];
+    const extension = fileExtension(file.name);
+    if (!["pdf", "doc", "docx"].includes(extension)) {
+      ctx.showToast("Choose a PDF, DOC, or DOCX file.");
+      return;
+    }
+    openSimpleDocumentModal(ctx, "upload", null, file);
+  }
+
+  async function replaceSimpleDocument(ctx, id, file) {
+    const data = ctx.getDocumentsData();
+    const item = data.documents.find(document => document.id === id);
+    if (!item || !file) return;
+    try {
+      const extension = await validateUpload(ctx, file);
+      const previousBlob = await getFile(id);
+      const previous = { ...item };
+      await putFile(id, new Blob([file], { type: file.type || "application/octet-stream" }));
+      item.type = extension;
+      item.mimeType = file.type || "application/octet-stream";
+      item.size = file.size;
+      item.originalName = Core.sanitizeFilename(file.name, displayName(item));
+      item.modifiedAt = new Date().toISOString();
+      if (!ctx.saveDocuments()) {
+        Object.assign(item, previous);
+        if (previousBlob) await putFile(id, previousBlob);
+        else await removeFile(id);
+        ctx.showToast("Unable to save replacement details. The original file was restored.");
+        return;
+      }
+      ctx.showToast("Document file replaced.");
+      ctx.renderPage();
+    } catch (error) {
+      console.error(error);
+      ctx.showToast(error.message || "Unable to replace this document.");
+    }
+  }
+
+  async function previewSimpleDocument(ctx, id) {
+    const item = ctx.getDocumentsData().documents.find(document => document.id === id);
+    if (!item) return;
+    revokeActivePreviewUrl();
+    try {
+      const blob = await getFile(id);
+      if (!blob) throw new Error("The file content is missing from local storage.");
+      item.lastAccessedAt = new Date().toISOString();
+      ctx.saveDocuments();
+      let content;
+      if (item.type === "pdf") {
+        activePreviewUrl = URL.createObjectURL(new Blob([blob], { type: "application/pdf" }));
+        content = `<iframe class="preview-iframe" src="${activePreviewUrl}" title="Preview of ${escape(ctx, displayName(item))}"></iframe>`;
+      } else if (PREVIEW_IMAGE_EXTS.includes(item.type)) {
+        activePreviewUrl = URL.createObjectURL(blob);
+        content = `<div class="preview-image-wrap"><img src="${activePreviewUrl}" alt="${escape(ctx, displayName(item))}"></div>`;
+      } else if (PREVIEW_TEXT_EXTS.includes(item.type)) {
+        const text = await blob.text();
+        const truncated = text.length > 250000;
+        content = `<pre class="preview-text">${escape(ctx, truncated ? text.slice(0, 250000) : text)}${truncated ? "\n\n… (preview truncated; download for full file)" : ""}</pre>`;
+      } else {
+        content = `<div class="preview-fallback"><span class="document-file-icon" aria-hidden="true">▤</span><h3>Preview isn't available for ${escape(ctx, item.type.toUpperCase())} files</h3><p class="muted-copy">Download the original file to view or edit its contents in a compatible app.</p></div>`;
+      }
+      const body = `<div class="preview-meta-pills"><span>${escape(ctx, CATEGORY_LABELS[item.category] || "Personal")}</span><span>${escape(ctx, item.type.toUpperCase())}</span><span>${formatBytes(item.size)}</span><span>Uploaded ${formatDate(item.uploadedAt)}</span></div>
+        <div class="preview-stage">${content}</div>
+        <div class="modal-actions"><button type="button" class="button secondary" data-action="close-modal">Close</button><button type="button" class="button" data-action="download-document" data-id="${escape(ctx, item.id)}">Download</button></div>`;
+      ctx.showModal(escape(ctx, displayName(item)), body, null, { wide: true, onClose: revokeActivePreviewUrl });
+    } catch (error) {
+      console.error(error);
+      ctx.showToast(error.message || "Unable to preview this document.");
+    }
+  }
+
+  async function downloadSimpleDocument(ctx, id) {
+    const item = ctx.getDocumentsData().documents.find(document => document.id === id);
+    if (!item) return;
+    try {
+      const blob = await getFile(id);
+      if (!blob) throw new Error("The file content is missing from local storage.");
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = downloadName(item);
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+    } catch (error) {
+      console.error(error);
+      ctx.showToast(error.message || "Unable to download this document.");
+    }
+  }
+
+  async function deleteSimpleDocument(ctx, id) {
+    const data = ctx.getDocumentsData();
+    const index = data.documents.findIndex(document => document.id === id);
+    if (index < 0) return;
+    const item = data.documents[index];
+    if (!confirm(`Delete "${displayName(item)}"? This cannot be undone.`)) return;
+    try {
+      const previousBlob = await getFile(id);
+      await removeFile(id);
+      data.documents.splice(index, 1);
+      if (!ctx.saveDocuments()) {
+        data.documents.splice(index, 0, item);
+        if (previousBlob) await putFile(id, previousBlob);
+        ctx.showToast("Unable to delete document details. The file was restored.");
+        return;
+      }
+      ctx.showToast("Document deleted.");
+      ctx.renderPage();
+    } catch (error) {
+      console.error(error);
+      ctx.showToast(error.message || "Unable to delete this document.");
+    }
+  }
+
+  function handleSimpleClick(ctx, target) {
+    const viewButton = target.closest("[data-doc-view]");
+    if (viewButton) {
+      ctx.getDocumentsUI().view = viewButton.dataset.docView;
+      ctx.renderPage();
+      return true;
+    }
+    const actionButton = target.closest("[data-action]");
+    if (!actionButton) return false;
+    const id = actionButton.dataset.id;
+    const item = ctx.getDocumentsData().documents.find(document => document.id === id);
+    switch (actionButton.dataset.action) {
+      case "upload-document":
+        document.getElementById("document-upload")?.click();
+        return true;
+      case "preview-document":
+        previewSimpleDocument(ctx, id);
+        return true;
+      case "download-document":
+        downloadSimpleDocument(ctx, id);
+        return true;
+      case "rename-document":
+        if (item) openSimpleDocumentModal(ctx, "rename", item);
+        return true;
+      case "change-document-category":
+        if (item) openSimpleDocumentModal(ctx, "category", item);
+        return true;
+      case "replace-document":
+        actionButton.closest(".document-list-row")?.querySelector("[data-doc-replace]")?.click();
+        return true;
+      case "delete-document":
+        deleteSimpleDocument(ctx, id);
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  function handleSimpleChange(ctx, target) {
+    if (target.matches("[data-doc-replace]")) {
+      const id = target.dataset.docReplace;
+      const file = target.files?.[0];
+      target.value = "";
+      if (file) replaceSimpleDocument(ctx, id, file);
+      return true;
+    }
+    return false;
+  }
+
   globalThis.WorkPilotDocuments = {
     DEFAULT_FOLDER_TREE,
     CATEGORIES,
@@ -950,12 +1277,12 @@
     removeFile,
     seedDefaultFolders,
     folderPath,
-    renderPage,
-    handleFiles,
-    previewDocument,
-    downloadDocument,
-    handleClick,
-    handleChange,
+    renderPage: renderSimplePage,
+    handleFiles: beginSimpleUpload,
+    previewDocument: previewSimpleDocument,
+    downloadDocument: downloadSimpleDocument,
+    handleClick: handleSimpleClick,
+    handleChange: handleSimpleChange,
     handleInput,
     revokeActivePreviewUrl
   };
